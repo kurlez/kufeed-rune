@@ -82,7 +82,7 @@ $$
         author = item.author,
         kind = item.kind,
         id = item.id,
-        url = if item.url.is_empty() { "https://kfeed.vercel.app".into() } else { item.url.clone() },
+        url = if item.url.is_empty() { crate::paths::DEFAULT_SERVER.into() } else { item.url.clone() },
     )
 }
 

@@ -18,8 +18,8 @@ use crate::api::{CookieJar, Client};
 use crate::demo;
 use crate::model::{Item, ReadRec, TodoItem, Topic};
 use crate::paths::{
-    absolute_url, app_home, fnv_key, headless_capture, now_ms, open_external, DEFAULT_IMAGE_MAX,
-    DEFAULT_PRECACHE, DEFAULT_SERVER, MIRROR_SERVER,
+    absolute_url, app_home, fnv_key, headless_capture, migrate_legacy_default_server, now_ms,
+    open_external, DEFAULT_IMAGE_MAX, DEFAULT_PRECACHE, DEFAULT_SERVER, MIRROR_SERVER,
 };
 use crate::store::{draft_from_item, Db};
 use crate::sync;
@@ -166,7 +166,12 @@ pub fn boot() -> AppState {
     if let Ok(db) = Db::open(&s.home) {
         if let Ok(Some(server)) = db.meta("server") {
             if !server.is_empty() {
-                s.server = server;
+                if let Some(migrated) = migrate_legacy_default_server(&server) {
+                    s.server = migrated;
+                    let _ = db.set_meta("server", &s.server);
+                } else {
+                    s.server = server;
+                }
             }
         }
         s.server_edit = TextEdit::new(&s.server);
@@ -1614,7 +1619,7 @@ fn settings_view(s: &AppState, k: &Kit) -> El {
                                     s,
                                     k,
                                     "服务器连接",
-                                    "主站是 kfeed.vercel.app，镜像是 kufeed.pages.dev。保存后下次同步使用新地址。",
+                                    "主站是 kufeed.app，镜像是 kufeed.pages.dev。保存后下次同步使用新地址。",
                                     server,
                                 ))
                                 .child(settings_section(

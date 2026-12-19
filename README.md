@@ -1,6 +1,6 @@
 # 每日推荐
 
-原生桌面客户端，用 Rust 和 [Rune](https://github.com/anomalyco/rune) 编写，面向 Windows 与 macOS。它读取 [kfeed.vercel.app](https://kfeed.vercel.app)（镜像 [kufeed.pages.dev](https://kufeed.pages.dev)）的每日推荐，并在本地保存可离线阅读的缓存。
+原生桌面客户端，用 Rust 和 [Rune](https://github.com/anomalyco/rune) 编写，面向 Windows 与 macOS。它读取 [kufeed.app](https://kufeed.app)（镜像 [kufeed.pages.dev](https://kufeed.pages.dev)）的每日推荐，并在本地保存可离线阅读的缓存。
 
 这是原生窗口程序，不是网页。
 

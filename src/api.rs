@@ -541,46 +541,46 @@ mod tests {
 
     #[test]
     fn same_origin_matches_server_rules() {
-        assert!(same_origin_allows("GET", Some("https://evil.example"), "kfeed.vercel.app", None));
-        assert!(same_origin_allows("POST", None, "kfeed.vercel.app", None));
+        assert!(same_origin_allows("GET", Some("https://evil.example"), "kufeed.app", None));
+        assert!(same_origin_allows("POST", None, "kufeed.app", None));
         assert!(same_origin_allows(
             "POST",
-            Some("https://kfeed.vercel.app"),
-            "kfeed.vercel.app",
+            Some("https://kufeed.app"),
+            "kufeed.app",
             None
         ));
         assert!(same_origin_allows(
             "POST",
-            Some("https://kfeed.vercel.app:443"),
-            "kfeed.vercel.app",
+            Some("https://kufeed.app:443"),
+            "kufeed.app",
             None
         ));
         assert!(!same_origin_allows(
             "POST",
             Some("https://evil.example"),
-            "kfeed.vercel.app",
+            "kufeed.app",
             None
         ));
-        assert!(!same_origin_allows("POST", Some("not a url"), "kfeed.vercel.app", None));
+        assert!(!same_origin_allows("POST", Some("not a url"), "kufeed.app", None));
         assert!(same_origin_allows(
             "POST",
             Some("https://kufeed.pages.dev"),
-            "kfeed.vercel.app",
+            "kufeed.app",
             Some("kufeed.pages.dev")
         ));
         assert!(!same_origin_allows(
             "POST",
-            Some("https://kfeed.vercel.app"),
-            "kfeed.vercel.app",
+            Some("https://kufeed.app"),
+            "kufeed.app",
             Some("kufeed.pages.dev")
         ));
     }
 
     #[test]
     fn origin_pair_uses_server_origin() {
-        let (origin, referer) = origin_pair("https://kfeed.vercel.app/").unwrap();
-        assert_eq!(origin, "https://kfeed.vercel.app");
-        assert_eq!(referer, "https://kfeed.vercel.app/");
+        let (origin, referer) = origin_pair("https://kufeed.app/").unwrap();
+        assert_eq!(origin, "https://kufeed.app");
+        assert_eq!(referer, "https://kufeed.app/");
         let (origin, _) = origin_pair("https://kufeed.pages.dev").unwrap();
         assert_eq!(origin, "https://kufeed.pages.dev");
     }
@@ -590,14 +590,14 @@ mod tests {
         let mut jar = CookieJar::default();
         jar.ingest(
             "__Host-df_at=abc; Path=/; Secure; HttpOnly; SameSite=Lax",
-            "kfeed.vercel.app",
+            "kufeed.app",
             true,
         );
-        let https = Url::parse("https://kfeed.vercel.app/api/auth?op=me").unwrap();
+        let https = Url::parse("https://kufeed.app/api/auth?op=me").unwrap();
         assert_eq!(jar.header_for(&https), "__Host-df_at=abc");
         let other = Url::parse("https://kufeed.pages.dev/api/auth?op=me").unwrap();
         assert_eq!(jar.header_for(&other), "");
-        let http = Url::parse("http://kfeed.vercel.app/api/auth?op=me").unwrap();
+        let http = Url::parse("http://kufeed.app/api/auth?op=me").unwrap();
         assert_eq!(jar.header_for(&http), "");
     }
 
@@ -629,7 +629,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("df-cookie-{}-{}", std::process::id(), now_ms()));
         let path = dir.join("session.cookies.json");
         let mut jar = CookieJar::default();
-        jar.ingest("__Host-df_at=abc; Path=/; Secure", "kfeed.vercel.app", true);
+        jar.ingest("__Host-df_at=abc; Path=/; Secure", "kufeed.app", true);
         jar.save(&path).unwrap();
         let loaded = CookieJar::load(&path);
         assert_eq!(loaded.cookies.len(), 1);

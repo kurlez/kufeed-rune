@@ -1,9 +1,17 @@
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::collections::HashSet;
+#[cfg(windows)]
+use std::sync::{Mutex, OnceLock};
 
-pub const DEFAULT_SERVER: &str = "https://kfeed.vercel.app";
+pub const DEFAULT_SERVER: &str = "https://kufeed.app";
+pub const LEGACY_DEFAULT_SERVER: &str = "https://kfeed.vercel.app";
 pub const MIRROR_SERVER: &str = "https://kufeed.pages.dev";
 pub const DEFAULT_IMAGE_MAX: u64 = 500 * 1024 * 1024;
 pub const DEFAULT_PRECACHE: u32 = 30;
+
+#[cfg(windows)]
+static RESTRICTED_FILES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 pub fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -83,11 +91,14 @@ pub fn restrict_file(path: &Path) {
     }
     #[cfg(windows)]
     {
+        if !claim_restrict(path) {
+            return;
+        }
         let user = std::env::var("USERNAME").unwrap_or_default();
         if user.is_empty() {
             return;
         }
-        let _ = std::process::Command::new("icacls")
+        let _ = windows_command("icacls")
             .arg(path)
             .arg("/inheritance:r")
             .arg("/grant:r")
@@ -98,6 +109,29 @@ pub fn restrict_file(path: &Path) {
     {
         let _ = path;
     }
+}
+
+#[cfg(windows)]
+fn claim_restrict(path: &Path) -> bool {
+    let set = RESTRICTED_FILES.get_or_init(|| Mutex::new(HashSet::new()));
+    match set.lock() {
+        Ok(mut guard) => guard.insert(path.to_path_buf()),
+        Err(_) => true,
+    }
+}
+
+#[cfg(windows)]
+fn windows_command(program: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
 }
 
 pub fn open_external(url: &str) {
@@ -113,7 +147,7 @@ pub fn open_external(url: &str) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
+        let _ = windows_command("cmd")
             .args(["/C", "start", "", url])
             .spawn();
     }
@@ -132,6 +166,15 @@ pub fn fnv_key(s: &str) -> String {
     format!("{h:016x}")
 }
 
+pub fn migrate_legacy_default_server(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed == LEGACY_DEFAULT_SERVER {
+        Some(DEFAULT_SERVER.to_string())
+    } else {
+        None
+    }
+}
+
 pub fn absolute_url(base: &str, path: &str) -> String {
     let path = path.trim();
     if path.starts_with("https://") || path.starts_with("http://") {
@@ -142,5 +185,46 @@ pub fn absolute_url(base: &str, path: &str) -> String {
         format!("{base}{path}")
     } else {
         format!("{base}/{path}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_server_is_kufeed_app() {
+        assert_eq!(DEFAULT_SERVER, "https://kufeed.app");
+        assert_eq!(MIRROR_SERVER, "https://kufeed.pages.dev");
+    }
+
+    #[test]
+    fn migrates_legacy_default_with_or_without_slash() {
+        assert_eq!(
+            migrate_legacy_default_server("https://kfeed.vercel.app").as_deref(),
+            Some(DEFAULT_SERVER)
+        );
+        assert_eq!(
+            migrate_legacy_default_server("https://kfeed.vercel.app/").as_deref(),
+            Some(DEFAULT_SERVER)
+        );
+        assert_eq!(
+            migrate_legacy_default_server("  https://kfeed.vercel.app/  ").as_deref(),
+            Some(DEFAULT_SERVER)
+        );
+    }
+
+    #[test]
+    fn leaves_custom_and_current_servers_untouched() {
+        assert_eq!(migrate_legacy_default_server(DEFAULT_SERVER), None);
+        assert_eq!(migrate_legacy_default_server(MIRROR_SERVER), None);
+        assert_eq!(
+            migrate_legacy_default_server("https://example.test"),
+            None
+        );
+        assert_eq!(
+            migrate_legacy_default_server("https://kfeed.vercel.app/custom"),
+            None
+        );
     }
 }
