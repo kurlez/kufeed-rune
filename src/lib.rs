@@ -1,0 +1,11 @@
+//! 每日推荐桌面客户端的协议、本地库与界面。
+
+pub mod api;
+pub mod demo;
+pub mod model;
+pub mod paths;
+pub mod store;
+pub mod sync;
+pub mod ui;
+
+pub use ui::{boot, view};
