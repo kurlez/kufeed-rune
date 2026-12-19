@@ -1,0 +1,32 @@
+name: windows
+
+on:
+  push:
+    branches: [main, "cursor/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Test
+        run: cargo test --target x86_64-pc-windows-msvc
+      - name: Build
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Package portable exe and zip
+        shell: pwsh
+        run: packaging/windows-installer.ps1 -Bin target\x86_64-pc-windows-msvc\release\daily-feed.exe -Out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daily-feed-windows
+          if-no-files-found: error
+          path: |
+            dist/daily-feed.exe
+            dist/daily-feed-windows.zip

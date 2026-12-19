@@ -69,6 +69,6 @@ cargo build --release --target x86_64-pc-windows-msvc
 packaging/windows-installer.ps1
 ```
 
-有 Inno Setup 时会生成 `每日推荐-setup.exe`，否则生成 zip。GitHub Actions 工作流 `.github/workflows/release.yml` 会在 macOS 与 Windows 上构建并上传这些产物，并在 Linux 上跑测试。
+脚本总会写出 `daily-feed.exe` 和 `daily-feed-windows.zip`；有 Inno Setup 时再生成 `每日推荐-setup.exe`。推送到 `main` 或 `cursor/**`，以及手动运行 `.github/workflows/windows.yml`，都会在 `windows-latest` 上用 `x86_64-pc-windows-msvc` 测试、构建，并上传可下载的 Windows 产物。`.github/workflows/release.yml` 仍会在 macOS 与 Windows 上构建并上传产物，并在 Linux 上跑测试。
 
 Rune 钉在 `dev` 分支的 `019d4aa72325bfc851d5cbc142224cc021435f3e`，同时使用 `rune-kit` 的 Markdown 与公式。

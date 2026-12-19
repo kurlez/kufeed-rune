@@ -43,17 +43,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - name: Test
+        run: cargo test --target x86_64-pc-windows-msvc
       - name: Build
         run: cargo build --release --target x86_64-pc-windows-msvc
       - name: Install Inno Setup
+        continue-on-error: true
         run: choco install innosetup -y
-      - name: Package exe and installer
+      - name: Package exe, zip, and installer
         shell: pwsh
         run: packaging/windows-installer.ps1 -Bin target\x86_64-pc-windows-msvc\release\daily-feed.exe -Out dist
       - uses: actions/upload-artifact@v4
         with:
-          name: daily-feed-windows
+          name: daily-feed-windows-release
+          if-no-files-found: error
           path: |
             dist/daily-feed.exe
-            dist/每日推荐-setup.exe
             dist/daily-feed-windows.zip
+            dist/每日推荐-setup.exe
