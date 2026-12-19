@@ -20,7 +20,8 @@ use crate::model::{Item, ProgressRec, ReadRec, TodoItem, Topic};
 use crate::people::PeopleDoc;
 use crate::paths::{
     absolute_url, app_home, cache_dir_overridden, copy_cache_if_empty, copy_to_clipboard, default_home,
-    fnv_key, headless_capture, migrate_legacy_default_server, now_ms, open_external, prepare_cache_dir,
+    external_domain, fnv_key, headless_capture, migrate_legacy_default_server, now_ms, open_external,
+    prepare_cache_dir,
     write_bootstrap_cache_dir, DEFAULT_IMAGE_MAX, DEFAULT_PRECACHE, DEFAULT_SERVER, MIRROR_SERVER,
 };
 use crate::store::{draft_from_item, Db};
@@ -78,6 +79,8 @@ pub struct AppState {
     open_topic: String,
     selected_id: String,
     shortcuts_open: bool,
+    confirm_external: bool,
+    pending_external: Option<(String, String)>,
     username: TextEdit,
     password: TextEdit,
     search: TextEdit,
@@ -144,6 +147,8 @@ impl AppState {
             open_topic: String::new(),
             selected_id: String::new(),
             shortcuts_open: false,
+            confirm_external: true,
+            pending_external: None,
             username: TextEdit::default(),
             password: TextEdit::default(),
             search: TextEdit::default(),
@@ -208,6 +213,7 @@ pub fn boot() -> AppState {
         s.reader_font = db.meta("reader_font").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(1);
         s.reader_theme = db.meta("reader_theme").ok().flatten().unwrap_or_else(|| "paper".into());
         s.hide_read = db.meta("hide_read").ok().flatten().as_deref() != Some("0");
+        s.confirm_external = db.meta("confirm_external").ok().flatten().as_deref() != Some("0");
         if s.hide_read {
             s.filter = Filter::Unread;
         }
@@ -548,6 +554,9 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     if s.shortcuts_open {
         shortcuts_dialog(s, &k, &mut overlays);
     }
+    if s.pending_external.is_some() {
+        external_dialog(s, &k, &mut overlays);
+    }
     if s.lightbox.is_some() {
         overlays.push(lightbox_overlay(s, &k));
     }
@@ -865,6 +874,7 @@ fn opinions_view(s: &AppState, k: &Kit) -> El {
     for item in s.people.filtered_items(&s.people_topic, &s.people_person) {
         let fid = item.fid.clone();
         let url = item.url.clone();
+        let press_url = url.clone();
         let in_feed = s.items.iter().any(|it| it.id == fid);
         views = views.child(
             col()
@@ -877,11 +887,20 @@ fn opinions_view(s: &AppState, k: &Kit) -> El {
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     if in_feed && !fid.is_empty() {
                         open_article(s, &fid, tx);
-                    } else if !url.is_empty() {
-                        open_external(&url);
+                    } else if !press_url.is_empty() {
+                        request_open_external(s, &press_url, "观点来源");
                     }
                 })
-                .child(text(item.title.clone()).font(title_style()).color(k.c.text_strong).wrap())
+                .child(
+                    text(if in_feed || url.is_empty() {
+                        item.title.clone()
+                    } else {
+                        format!("{} ↗", item.title)
+                    })
+                    .font(title_style())
+                    .color(k.c.text_strong)
+                    .wrap(),
+                )
                 .child(
                     text(format!(
                         "{} · {} · {}",
@@ -1693,12 +1712,12 @@ fn feed_row_item(s: &AppState, id: &str) -> El {
                                         .build(&k),
                                 )
                                 .child(
-                                    Button::new("原文")
+                                    Button::new("原文 ↗")
                                         .variant(ButtonVariant::Ghost)
                                         .control_size(ControlSize::Small)
                                         .on_press({
                                             let url = item.url.clone();
-                                            move |_s: &mut AppState| open_external(&url)
+                                            move |s: &mut AppState| request_open_external(s, &url, "原文")
                                         })
                                         .build(&k),
                                 )
@@ -1934,13 +1953,13 @@ fn reader_view(s: &AppState, k: &Kit) -> El {
                         .build(k),
                 )
                 .child(
-                    Button::new("原网页")
+                    Button::new("原网页 ↗")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .shortcut("V")
                         .on_press({
                             let url = url.clone();
-                            move |_s: &mut AppState| open_external(&url)
+                            move |s: &mut AppState| request_open_external(s, &url, "原网页")
                         })
                         .build(k),
                 )
@@ -2355,10 +2374,10 @@ fn media_reader_panel(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
         }
         if !url.is_empty() {
             card = card.child(
-                Button::new("打开播放页")
+                Button::new("在原站播放 ↗")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press(move |_s: &mut AppState| open_external(&url))
+                    .on_press(move |s: &mut AppState| request_open_external(s, &url, "在原站播放"))
                     .build(k),
             );
         }
@@ -2367,10 +2386,10 @@ fn media_reader_panel(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
         if !item.weread.is_empty() {
             let url = item.weread.clone();
             card = card.child(
-                Button::new("在微信读书打开")
+                Button::new("前往微信读书 ↗")
                     .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
-                    .on_press(move |_s: &mut AppState| open_external(&url))
+                    .on_press(move |s: &mut AppState| request_open_external(s, &url, "前往微信读书"))
                     .build(k),
             );
         }
@@ -2378,15 +2397,15 @@ fn media_reader_panel(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
     if item.kind == "series" {
         for (n, url, part) in item.episodes().into_iter().take(8) {
             let label = if part.is_empty() {
-                format!("第 {n} 集")
+                format!("第 {n} 集 ↗")
             } else {
-                format!("第 {n} 集 · {part}")
+                format!("第 {n} 集 · {part} ↗")
             };
             card = card.child(
                 text(label)
                     .font(meta_style())
                     .color(k.c.text_accent)
-                    .on_press(move |_s: &mut AppState| open_external(&url)),
+                    .on_press(move |s: &mut AppState| request_open_external(s, &url, "分集")),
             );
         }
     }
@@ -2466,10 +2485,10 @@ fn comments_block(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
         }
         if !url.is_empty() {
             card = card.child(
-                text("打开原评论")
+                text("打开原评论 ↗")
                     .font(meta_style())
                     .color(k.c.text_accent)
-                    .on_press(move |_s: &mut AppState| open_external(&url)),
+                    .on_press(move |s: &mut AppState| request_open_external(s, &url, "打开原评论")),
             );
         }
         block = block.child(card);
@@ -2498,20 +2517,20 @@ fn no_reader_card(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
         .child(text(item.takeaway.clone()).font(body_style()).color(k.c.text_weak).wrap());
     let mut actions: Vec<(String, String)> = Vec::new();
     if !item.mp.is_empty() {
-        actions.push(("打开公众号原文".into(), item.mp.clone()));
+        actions.push(("打开公众号原文 ↗".into(), item.mp.clone()));
     }
     if !item.weread.is_empty() {
-        actions.push(("在微信读书打开".into(), item.weread.clone()));
+        actions.push(("前往微信读书 ↗".into(), item.weread.clone()));
     }
     if !item.raw_url.is_empty() {
-        actions.push(("打开备份页".into(), item.raw_url.clone()));
+        actions.push(("打开备份页 ↗".into(), item.raw_url.clone()));
     }
     if !item.url.is_empty() {
-        actions.push(("打开原文".into(), item.url.clone()));
+        actions.push(("打开原文 ↗".into(), item.url.clone()));
     }
     if !item.play_id.is_empty() || item.kind == "video" || item.kind == "podcast" {
         if !item.url.is_empty() {
-            actions.push(("打开播放页".into(), item.url.clone()));
+            actions.push(("在原站播放 ↗".into(), item.url.clone()));
         }
     }
     for (label, url) in actions {
@@ -2519,7 +2538,7 @@ fn no_reader_card(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
             Button::new(&label)
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
-                .on_press(move |_s: &mut AppState| open_external(&url))
+                .on_press(move |s: &mut AppState| request_open_external(s, &url, &label))
                 .build(k),
         );
     }
@@ -2577,7 +2596,7 @@ fn reader_body(s: &AppState, k: &Kit, body: &str, tab_key: &str) -> El {
                         s.lightbox = Some((src.clone(), alt.clone()));
                     })
                 })
-                .on_link(|_s: &mut AppState, url| open_external(url))
+                .on_link(|s: &mut AppState, url| request_open_external(s, url, "正文链接"))
                 .build(k),
         );
     }
@@ -2596,7 +2615,7 @@ fn reader_body(s: &AppState, k: &Kit, body: &str, tab_key: &str) -> El {
                 s.lightbox = Some((src.clone(), alt.clone()));
             })
         })
-        .on_link(|_s: &mut AppState, url| open_external(url))
+        .on_link(|s: &mut AppState, url| request_open_external(s, url, "正文链接"))
         .build(k)
 }
 
@@ -2624,14 +2643,19 @@ fn render_html_block(s: &AppState, k: &Kit, block: &crate::html::HtmlBlock, inde
             let mut md = body.clone();
             for (label, href) in links {
                 if !label.is_empty() && md.contains(label) {
-                    md = md.replacen(label, &format!("[{label}]({href})"), 1);
+                    let shown = if (href.starts_with("http://") || href.starts_with("https://")) && !label.contains('↗') {
+                        format!("{label} ↗")
+                    } else {
+                        label.clone()
+                    };
+                    md = md.replacen(label, &format!("[{shown}]({href})"), 1);
                 }
             }
             Markdown::new(md)
                 .key(format!("html-p-{index}-{}", s.reader_font))
                 .style(reader_md_style(s, k))
                 .selectable(true)
-                .on_link(|_s: &mut AppState, url| open_external(url))
+                .on_link(|s: &mut AppState, url| request_open_external(s, url, "正文链接"))
                 .build(k)
         }
         List { ordered, items } => {
@@ -2643,7 +2667,7 @@ fn render_html_block(s: &AppState, k: &Kit, block: &crate::html::HtmlBlock, inde
                         .key(format!("html-li-{index}-{i}-{}", s.reader_font))
                         .style(reader_md_style(s, k))
                         .selectable(true)
-                        .on_link(|_s: &mut AppState, url| open_external(url))
+                        .on_link(|s: &mut AppState, url| request_open_external(s, url, "正文链接"))
                         .build(k),
                 );
             }
@@ -2909,7 +2933,7 @@ fn topic_detail(s: &AppState, k: &Kit) -> El {
                                     Markdown::new(narrative)
                                         .key(format!("topic-md-{}", s.open_topic))
                                         .selectable(true)
-                                        .on_link(|_s: &mut AppState, url| open_external(url))
+                                        .on_link(|s: &mut AppState, url| request_open_external(s, url, "正文链接"))
                                         .build(k),
                                 )
                                 .child(text("相关文章").font(TextStyle::new(13.0, 620.0).lh(18.0)).color(k.c.text_strong))
@@ -3031,6 +3055,18 @@ fn settings_view(s: &AppState, k: &Kit) -> El {
         Switch::new(s.dark)
             .label("深色外观")
             .on_toggle_tx(|s: &mut AppState, tx: &mut Tx| toggle_theme(s, tx))
+            .build(k),
+    ).child(
+        Switch::new(s.confirm_external)
+            .label("跳到外站前弹窗确认")
+            .on_toggle(|s: &mut AppState| {
+                s.confirm_external = !s.confirm_external;
+                if !s.demo {
+                    if let Ok(db) = Db::open(&s.home) {
+                        let _ = db.set_meta("confirm_external", if s.confirm_external { "1" } else { "0" });
+                    }
+                }
+            })
             .build(k),
     );
     let cache_dir = col()
@@ -3709,6 +3745,17 @@ fn scene_feed_dark(s: &mut AppState) {
     s.dark = true;
 }
 
+fn scene_external_prompt(s: &mut AppState) {
+    scene_feed(s);
+    s.confirm_external = true;
+    let url = s
+        .items
+        .first()
+        .map(|it| it.url.clone())
+        .unwrap_or_else(|| "https://example.test/article".into());
+    s.pending_external = Some((url, "原文".into()));
+}
+
 fn scene_reader(s: &mut AppState) {
     scene_feed(s);
     s.page = Page::Reader;
@@ -4046,12 +4093,111 @@ fn move_selection(s: &mut AppState, delta: i32) -> Option<String> {
     Some(id)
 }
 
-fn open_original(s: &AppState) {
+fn request_open_external(s: &mut AppState, url: &str, label: &str) {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    if s.confirm_external {
+        s.pending_external = Some((url.to_string(), label.to_string()));
+        return;
+    }
+    open_external(url);
+    let domain = external_domain(url);
+    s.toast = if domain.is_empty() {
+        "已在浏览器打开".into()
+    } else {
+        format!("已在浏览器打开 {domain}")
+    };
+    s.toast_until = now_ms() + 2400;
+}
+
+fn confirm_external_open(s: &mut AppState) {
+    let Some((url, _)) = s.pending_external.take() else {
+        return;
+    };
+    open_external(&url);
+    let domain = external_domain(&url);
+    s.toast = if domain.is_empty() {
+        "已在浏览器打开".into()
+    } else {
+        format!("已在浏览器打开 {domain}")
+    };
+    s.toast_until = now_ms() + 2400;
+}
+
+fn cancel_external_open(s: &mut AppState) {
+    s.pending_external = None;
+}
+
+fn external_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
+    let Some((url, label)) = s.pending_external.clone() else {
+        return;
+    };
+    let domain = external_domain(&url);
+    let shown = if url.chars().count() > 96 {
+        format!("{}…", url.chars().take(96).collect::<String>())
+    } else {
+        url.clone()
+    };
+    let body = col()
+        .gap(10.0)
+        .child(text(if label.is_empty() { "外部链接".into() } else { label }).font(meta_style()).color(k.c.text_muted))
+        .child(text(if domain.is_empty() { "未知网站".into() } else { domain }).font(title_style()).color(k.c.text_strong))
+        .child(text(shown).font(body_style()).color(k.c.text_weak).wrap())
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("在浏览器打开")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| confirm_external_open(s))
+                        .build(k),
+                )
+                .child(
+                    Button::new("复制链接")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| {
+                            if copy_to_clipboard(&url) {
+                                s.toast = "已复制链接".into();
+                            } else {
+                                s.toast = "复制失败".into();
+                            }
+                            s.toast_until = now_ms() + 1800;
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new("取消")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| cancel_external_open(s))
+                        .build(k),
+                ),
+        );
+    Dialog::new("external-link", "即将跳转到外部网站")
+        .description("确认后再离开每日推荐。Esc 取消，Enter 打开。")
+        .open(true)
+        .fit()
+        .width(520.0)
+        .body_padded(true)
+        .on_close(|s: &mut AppState| cancel_external_open(s))
+        .child(body)
+        .build(k, overlays);
+}
+
+fn open_original(s: &mut AppState) {
     let id = action_id(s);
-    if let Some(item) = s.items.iter().find(|it| it.id == id) {
-        if !item.url.is_empty() {
-            open_external(&item.url);
-        }
+    let url = s
+        .items
+        .iter()
+        .find(|it| it.id == id)
+        .map(|it| it.url.clone())
+        .unwrap_or_default();
+    if !url.is_empty() {
+        request_open_external(s, &url, "原文");
     }
 }
 
@@ -4060,6 +4206,10 @@ fn open_original(s: &AppState) {
 pub(crate) fn apply_command(s: &mut AppState, command: Command) -> bool {
     match command {
         Command::Escape | Command::Back => {
+            if s.pending_external.is_some() {
+                cancel_external_open(s);
+                return true;
+            }
             if s.lightbox.is_some() {
                 s.lightbox = None;
                 return true;
@@ -4099,6 +4249,10 @@ pub(crate) fn apply_command(s: &mut AppState, command: Command) -> bool {
             }
         }
         Command::Open => {
+            if s.pending_external.is_some() {
+                confirm_external_open(s);
+                return true;
+            }
             let id = action_id(s);
             if id.is_empty() || s.page == Page::Reader {
                 return false;
@@ -4288,6 +4442,7 @@ pub fn run() {
             ("offline", scene_offline),
             ("topics", scene_topics),
             ("settings", scene_settings),
+            ("external-prompt", scene_external_prompt),
             ("shortcuts", scene_shortcuts),
             ("real-reader-01", scene_real_reader_01),
             ("real-reader-02", scene_real_reader_02),
@@ -4336,6 +4491,43 @@ pub fn run() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn external_prompt_opens_confirms_and_cancels() {
+        let mut state = boot();
+        scene_feed(&mut state);
+        state.confirm_external = true;
+        request_open_external(&mut state, "https://www.example.test/story", "原文");
+        assert_eq!(
+            state.pending_external.as_ref().map(|p| p.0.as_str()),
+            Some("https://www.example.test/story")
+        );
+        assert!(apply_command(&mut state, Command::Escape));
+        assert!(state.pending_external.is_none());
+
+        request_open_external(&mut state, "https://www.example.test/story", "原文");
+        assert!(apply_command(&mut state, Command::Open));
+        assert!(state.pending_external.is_none());
+        assert!(state.toast.contains("www.example.test"));
+
+        state.confirm_external = false;
+        request_open_external(&mut state, "https://kufeed.app/a", "原文");
+        assert!(state.pending_external.is_none());
+        assert_eq!(state.toast, "已在浏览器打开 kufeed.app");
+    }
+
+    #[test]
+    fn confirm_external_setting_roundtrip() {
+        let home = std::env::temp_dir().join(format!("df-ext-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&home);
+        let db = Db::open(&home).unwrap();
+        assert!(db.meta("confirm_external").unwrap().is_none());
+        db.set_meta("confirm_external", "0").unwrap();
+        assert_eq!(db.meta("confirm_external").unwrap().as_deref(), Some("0"));
+        let again = Db::open(&home).unwrap();
+        assert_eq!(again.meta("confirm_external").unwrap().as_deref(), Some("0"));
+        let _ = std::fs::remove_dir_all(home);
+    }
 
     #[test]
     fn app_icon_png_is_embedded() {

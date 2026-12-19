@@ -751,7 +751,13 @@ fn inline_markdown(el: ElementRef<'_>) -> String {
                             if href.is_empty() {
                                 out.push_str(&label);
                             } else {
-                                out.push_str(&format!("[{}]({href})", label.trim()));
+                                let mut shown = label.trim().to_string();
+                                if href.starts_with("http://") || href.starts_with("https://") {
+                                    if !shown.contains('↗') {
+                                        shown.push_str(" ↗");
+                                    }
+                                }
+                                out.push_str(&format!("[{shown}]({href})"));
                             }
                         }
                         "br" => out.push('\n'),

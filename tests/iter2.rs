@@ -19,7 +19,7 @@ fn html_to_markdown_keeps_inline_marks_and_links() {
     assert!(md.contains("**加粗**"), "{md}");
     assert!(md.contains("*斜体*"), "{md}");
     assert!(md.contains("`code`"), "{md}");
-    assert!(md.contains("[链接](https://example.test)"), "{md}");
+    assert!(md.contains("[链接 ↗](https://example.test)"), "{md}");
     assert!(!md.contains("<strong>"));
 }
 

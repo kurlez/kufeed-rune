@@ -343,11 +343,25 @@ pub fn copy_to_clipboard(text: &str) -> bool {
     }
 }
 
+pub fn external_domain(url: &str) -> String {
+    let trimmed = url.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return String::new();
+    };
+    let Some(host) = parsed.host_str() else {
+        return String::new();
+    };
+    match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
+}
+
 pub fn open_external(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return;
     }
-    if headless_capture() || std::env::var("DAILY_FEED_NO_OPEN").ok().as_deref() == Some("1") {
+    if cfg!(test) || headless_capture() || std::env::var("DAILY_FEED_NO_OPEN").ok().as_deref() == Some("1") {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -421,6 +435,15 @@ mod tests {
             migrate_legacy_default_server("  https://kfeed.vercel.app/  ").as_deref(),
             Some(DEFAULT_SERVER)
         );
+    }
+
+    #[test]
+    fn external_domain_extracts_host_and_port() {
+        assert_eq!(external_domain("https://www.example.com/a?b=1"), "www.example.com");
+        assert_eq!(external_domain("http://kufeed.app:8080/read"), "kufeed.app:8080");
+        assert_eq!(external_domain("https://例子.测试/路径"), "xn--fsqu00a.xn--0zwm56d");
+        assert_eq!(external_domain("not a url"), "");
+        assert_eq!(external_domain("ftp://example.com/file"), "example.com");
     }
 
     #[test]
