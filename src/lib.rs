@@ -12,5 +12,6 @@ pub mod reader;
 pub mod store;
 pub mod sync;
 pub mod ui;
+pub mod verify;
 
 pub use ui::{boot, view};

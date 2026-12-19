@@ -19,6 +19,7 @@ pub enum Command {
     Sync,
     ToggleTheme,
     ToggleShortcuts,
+    CopyLink,
     Escape,
 }
 
@@ -83,6 +84,7 @@ fn text_command(text: &str, shift: bool, in_reader: bool) -> Option<Command> {
         "/" => Some(Command::FocusSearch),
         "r" | "R" => Some(Command::Sync),
         "d" | "D" => Some(Command::ToggleTheme),
+        "c" | "C" => Some(Command::CopyLink),
         "1" => Some(Command::View(1)),
         "2" => Some(Command::View(2)),
         "3" => Some(Command::View(3)),
@@ -103,6 +105,7 @@ pub const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("Esc / Backspace", "返回列表或关闭浮层"),
             ("M", "标为已读或未读"),
             ("B / S", "加入或取消书签"),
+            ("C", "复制链接"),
             ("[ / ] / Tab", "切换中文摘要与原文·译文"),
         ],
     ),
@@ -152,6 +155,7 @@ mod tests {
         assert_eq!(command_for(&text("/"), none, false, false), Some(Command::FocusSearch));
         assert_eq!(command_for(&text("r"), none, false, false), Some(Command::Sync));
         assert_eq!(command_for(&text("d"), none, false, false), Some(Command::ToggleTheme));
+        assert_eq!(command_for(&text("c"), none, false, true), Some(Command::CopyLink));
         assert_eq!(command_for(&text("?"), none, false, false), Some(Command::ToggleShortcuts));
     }
 

@@ -429,6 +429,15 @@ pub struct TocJump {
 
 /// Estimate each heading's vertical offset from the top of the reader scroll content.
 pub fn heading_offsets(doc: &HtmlDoc, font_px: f32, chrome_h: f32) -> Vec<TocJump> {
+    heading_offsets_with_images(doc, font_px, chrome_h, |_| None)
+}
+
+pub fn heading_offsets_with_images(
+    doc: &HtmlDoc,
+    font_px: f32,
+    chrome_h: f32,
+    image_height: impl Fn(&str) -> Option<(f32, f32)>,
+) -> Vec<TocJump> {
     let lh = (font_px * 1.7).max(font_px + 6.0);
     let mut y = chrome_h.max(0.0);
     let mut out = Vec::new();
@@ -443,7 +452,14 @@ pub fn heading_offsets(doc: &HtmlDoc, font_px: f32, chrome_h: f32) -> Vec<TocJum
                         y,
                     });
                 }
-                y += if *level <= 1 { font_px * 2.1 } else { font_px * 1.65 } + 12.0;
+                let heading_px = if *level <= 1 {
+                    font_px + 8.0
+                } else if *level == 2 {
+                    font_px + 4.0
+                } else {
+                    font_px + 2.0
+                };
+                y += wrap_lines(text, heading_px) * (heading_px * 1.35) + 14.0;
             }
             HtmlBlock::Paragraph { text, .. } => {
                 y += wrap_lines(text, font_px) * lh + 12.0;
@@ -458,11 +474,40 @@ pub fn heading_offsets(doc: &HtmlDoc, font_px: f32, chrome_h: f32) -> Vec<TocJum
             HtmlBlock::Code { text, .. } => {
                 y += text.lines().count().max(1) as f32 * (font_px + 4.0) + 24.0;
             }
-            HtmlBlock::Table { rows, .. } => {
-                y += (rows.len() as f32 + 1.0) * (lh + 8.0) + 12.0;
+            HtmlBlock::Table { headers, rows } => {
+                let cols = headers.len().max(rows.first().map(|r| r.len()).unwrap_or(1)).max(1) as f32;
+                let cell_font = font_px;
+                let mut table_h = 0.0;
+                if !headers.is_empty() {
+                    let lines = headers
+                        .iter()
+                        .map(|c| wrap_lines_in(c, cell_font, 740.0 / cols))
+                        .fold(1.0, f32::max);
+                    table_h += lines * lh + 8.0;
+                }
+                for row in rows {
+                    let lines = row
+                        .iter()
+                        .map(|c| wrap_lines_in(c, cell_font, 740.0 / cols))
+                        .fold(1.0, f32::max);
+                    table_h += lines * lh + 8.0;
+                }
+                y += table_h + 12.0;
             }
-            HtmlBlock::Meta { rows } => y += rows.len() as f32 * (font_px + 8.0) + 8.0,
-            HtmlBlock::Image { .. } => y += 280.0,
+            HtmlBlock::Meta { rows } => y += rows.len() as f32 * (font_px + 10.0) + 8.0,
+            HtmlBlock::Image { key, src, alt } => {
+                let lookup = if key.is_empty() { src.as_str() } else { key.as_str() };
+                let drawn = image_height(lookup)
+                    .map(|(w, h)| {
+                        if w > 1.0 {
+                            (h * (740.0 / w).min(1.0)).max(80.0)
+                        } else {
+                            h.max(80.0)
+                        }
+                    })
+                    .unwrap_or(240.0);
+                y += drawn + if alt.is_empty() { 12.0 } else { 28.0 };
+            }
             HtmlBlock::Rule => y += 16.0,
             HtmlBlock::Callout { text, .. } => y += wrap_lines(text, font_px) * lh + 28.0,
         }
@@ -490,8 +535,16 @@ pub fn active_heading(jumps: &[TocJump], scroll_y: f32) -> Option<&TocJump> {
 }
 
 fn wrap_lines(text: &str, font_px: f32) -> f32 {
-    let chars_per_line = (720.0 / (font_px * 0.92)).max(18.0);
-    ((text.chars().count() as f32) / chars_per_line).ceil().max(1.0)
+    wrap_lines_in(text, font_px, 740.0)
+}
+
+fn wrap_lines_in(text: &str, font_px: f32, column_w: f32) -> f32 {
+    let units: f32 = text
+        .chars()
+        .map(|c| if c.is_ascii() { 0.55 } else { 1.0 })
+        .sum();
+    let per_line = (column_w / font_px.max(1.0)).max(8.0);
+    (units / per_line).ceil().max(1.0)
 }
 
 pub fn html_to_markdown(html: &str) -> String {
@@ -738,5 +791,12 @@ mod tests {
         assert_eq!(y, jumps[1].y);
         assert_eq!(reader_font_px(0), 14.0);
         assert_eq!(reader_font_px(3), 20.0);
+        let small = heading_offsets(&doc, 14.0, 120.0);
+        let large = heading_offsets(&doc, 20.0, 120.0);
+        assert!(large[1].y > small[1].y);
+        let with_image = parse_html("<h2 id=\"a\">图前</h2><p><img data-k=\"pic\" alt=\"图\"></p><h2 id=\"b\">图后</h2>");
+        let tall = heading_offsets_with_images(&with_image, 16.0, 80.0, |_| Some((740.0, 400.0)));
+        let short = heading_offsets_with_images(&with_image, 16.0, 80.0, |_| Some((740.0, 120.0)));
+        assert!(tall[1].y > short[1].y);
     }
 }
