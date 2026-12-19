@@ -2409,13 +2409,32 @@ fn reader_body(s: &AppState, k: &Kit, body: &str, tab_key: &str) -> El {
             html = crate::html::html_to_markdown(body);
         }
         let _ = tab_key;
-        let _ = html;
         let mut doc = crate::html::parse_html(body);
         if let Some(item) = s.items.iter().find(|it| it.id == s.open_id) {
             crate::html::strip_duplicate_title(&mut doc, &item.title);
         }
-        // Native blocks keep each inline image in document order and scale with A-/A+.
-        return render_html_doc(s, k, &doc);
+        if html.trim().is_empty() {
+            return render_html_doc(s, k, &doc);
+        }
+        let style = reader_md_style(s, k);
+        return col().w_full().gap(12.0).child(
+            Markdown::new(html)
+                .key(format!("html-{}-{}-{}", s.open_id, s.reader_tab, s.reader_font))
+                .style(style)
+                .selectable(true)
+                .windowed(true)
+                .missing_image(MissingImage::AltText)
+                .images(|src| md_images().lock().ok().and_then(|m| m.get(src).cloned()))
+                .image_frame(|el, frame| {
+                    let src = frame.src.to_string();
+                    let alt = frame.alt.to_string();
+                    el.on_press(move |s: &mut AppState| {
+                        s.lightbox = Some((src.clone(), alt.clone()));
+                    })
+                })
+                .on_link(|_s: &mut AppState, url| open_external(url))
+                .build(k),
+        );
     }
     let style = reader_md_style(s, k);
     Markdown::new(body.to_string())
