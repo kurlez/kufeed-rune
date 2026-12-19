@@ -1,0 +1,387 @@
+{
+  "topics": [
+    {
+      "key": "ai-models",
+      "label": "AI模型与研究",
+      "emoji": "🧠",
+      "desc": "前沿模型、开源模型、递归自我改进、评测、AI 安全与对齐"
+    },
+    {
+      "key": "ai-coding",
+      "label": "AI编程与工具",
+      "emoji": "🛠️",
+      "desc": "AI 编程、智能体、LLM 工具与实践"
+    },
+    {
+      "key": "compute",
+      "label": "算力与芯片",
+      "emoji": "🔌",
+      "desc": "GPU、TPU、存储、半导体与数据中心"
+    },
+    {
+      "key": "ai-business",
+      "label": "AI商业与产业",
+      "emoji": "💼",
+      "desc": "AI 公司战略、收入、定价、竞争与创业"
+    },
+    {
+      "key": "platforms",
+      "label": "科技公司与平台",
+      "emoji": "📱",
+      "desc": "苹果、亚马逊、谷歌等大公司的财报与平台之争"
+    },
+    {
+      "key": "media",
+      "label": "媒体与内容",
+      "emoji": "🎬",
+      "desc": "流媒体、短剧、创作者经济、内容生产与分发"
+    },
+    {
+      "key": "policy",
+      "label": "政策与地缘",
+      "emoji": "🏛️",
+      "desc": "监管、中美科技竞争、国家安全、政治"
+    },
+    {
+      "key": "economy",
+      "label": "经济与社会",
+      "emoji": "📈",
+      "desc": "宏观经济、就业、AI 对社会和个人的影响"
+    },
+    {
+      "key": "science",
+      "label": "科学与进步",
+      "emoji": "🔬",
+      "desc": "科学研究、生物科技、城市与基础设施、进步研究"
+    }
+  ],
+  "people": [
+    {
+      "id": "ben-thompson",
+      "name": "Ben Thompson",
+      "zh": "Stratechery",
+      "bio": "Stratechery 作者，科技战略与商业分析",
+      "x": "benthompson",
+      "site": "https://stratechery.com/",
+      "avatar": "people/ben-thompson.jpg",
+      "n": 19,
+      "latest": "2026-12-10",
+      "summary": "最近几周几乎都围绕黄仁勋离开 Nvidia：从“个人例外”到“讣告集”，他认为 AI 被定义为国家安全技术后，科技公司的旧范式终结了。",
+      "views": {
+        "compute": "黄仁勋离任与 Nvidia 财报“平淡”被他视为一个时代的结束，也会伤害美国自身的芯片生态。",
+        "platforms": "质疑苹果能否跳出“以应用为中心”的范式；分析亚马逊想证明 AWS 不是“新云”的逻辑。",
+        "ai-business": "对第三方 AI 代理替人购物的“代理式电商”持怀疑态度。",
+        "policy": "AI 一旦被当作国家安全技术，“卖给全世界”的模式就难以为继。"
+      }
+    },
+    {
+      "id": "benedict-evans",
+      "name": "Benedict Evans",
+      "zh": "科技分析师",
+      "bio": "独立科技分析师，写 AI、平台与产业结构",
+      "x": "benedictevans",
+      "site": "https://www.ben-evans.com/",
+      "avatar": "people/benedict-evans.jpg",
+      "n": 7,
+      "latest": "2026-11-18",
+      "summary": "一贯追问“这到底会变成什么”：AI 采用广而浅，扩散不等于转型，模型会商品化，价值上移到产品和工作流。",
+      "views": {
+        "ai-business": "OpenAI 没有独家技术和网络效应；走出供给紧缺后，模型公司可能变成低毛利基础设施。",
+        "economy": "给职业打“AI 暴露度”分基本做不到，因为工作和技术都会变。",
+        "ai-coding": "“人人都能自己造软件、App 已死”误解了大多数人的思维方式。",
+        "compute": "大厂资本开支跑赢现金流，越来越多靠债务和租赁。"
+      }
+    },
+    {
+      "id": "doug-shapiro",
+      "name": "Doug Shapiro",
+      "zh": "The Mediator",
+      "bio": "The Mediator 作者，媒体与娱乐产业的经济学",
+      "site": "https://dougshapiro.substack.com/",
+      "avatarNote": "Substack 作者头像",
+      "avatar": "people/doug-shapiro.jpg",
+      "n": 37,
+      "latest": "2026-12-09",
+      "summary": "互联网把分发成本打到零，GenAI 要把创作成本也打到零：内容会爆炸式过剩，注意力不增长，价值转向稀缺的东西（信任、IP、粉丝、选择那一刻的控制权）；这次又补上需求侧：用“待办任务”解释人们到底想让媒体做什么。",
+      "views": {
+        "media": "流媒体比传统电视结构性更不赚钱；创作者媒体和社交视频持续抢份额；消费者对“质量”的定义在变，价值流向稀缺的互补品和选择入口。",
+        "ai-business": "价值转向互补品和卡脖子环节；AI 可能成为位于平台之上的发现与协调层；真正的机会是全新形态，而不是更便宜的旧东西。",
+        "economy": "注意力基本不增长、创作成本下降，推出价格通缩与内容“获客化”；分布更极端，幂律下爆款与长尾两极化。",
+        "platforms": "社交平台靠多巴胺与默认思维让消费不费力；Netflix 想靠 IP 过滤器和护城河应对 AI 内容洪水。",
+        "policy": "对各州阻止 Paramount–WBD 合并的反垄断诉讼持怀疑态度，认为未必能达到保护竞争的目的。",
+        "ai-models": "GenAI 首先是“概念机器”，让意义可计算；视频生成是新形式，而不只是更便宜的拍摄。"
+      }
+    },
+    {
+      "id": "jack-clark",
+      "name": "Jack Clark",
+      "zh": "Import AI",
+      "bio": "Anthropic 联合创始人，Import AI 周报作者",
+      "x": "jackclarkSF",
+      "site": "https://importai.substack.com/",
+      "avatar": "people/jack-clark.jpg",
+      "n": 11,
+      "latest": "2026-11-30",
+      "summary": "认为奇点已经开始、AI 将加速科学，人类需要新的学问（“机器诠释学”）去理解机器做出的科研。",
+      "views": {
+        "ai-models": "持续追踪 RSI、对齐与开发过程中的欺瞒等前沿研究。",
+        "science": "AI 会加快科学进步，如何准备基础设施和安全措施将定义 2027 年以后。",
+        "economy": "在 IMF 讲奇点已开始；Anthropic 约 20% 股权用于公共利益。"
+      }
+    },
+    {
+      "id": "chris-miller",
+      "name": "Chris Miller",
+      "zh": "《芯片战争》作者",
+      "bio": "《芯片战争》作者，塔夫茨大学弗莱彻学院教授",
+      "x": "crmiller1",
+      "avatar": "people/chris-miller.jpg",
+      "n": 6,
+      "latest": "2026-12-02",
+      "summary": "从芯片与地缘角度看 AI：中美科技“休战”破裂、后黄仁勋时代的 Nvidia、数据中心的军事安全。",
+      "views": {
+        "compute": "Nvidia 的领导层变动与芯片供应链是 AI 竞争的核心变量。",
+        "policy": "中美贸易科技“休战”未能延长会冲击 AI 供应链；数据中心需要防御无人机战争。"
+      }
+    },
+    {
+      "id": "pan-luan",
+      "name": "潘乱",
+      "zh": "《乱翻书》",
+      "bio": "播客《乱翻书》主播，聊互联网与商业",
+      "site": "https://podcasts.apple.com/cn/podcast/id1591595410",
+      "avatarNote": "《乱翻书》播客封面",
+      "avatar": "people/pan-luan.jpg",
+      "n": 11,
+      "latest": "2026-12-10",
+      "summary": "从产品和行业一线看中国互联网：AI 漫剧的赚钱方式、个人 Agent 之争、大厂 AI 办公整合。",
+      "views": {
+        "ai-business": "个人 Agent 正成为下一个入口之争，大厂在 AI 办公上收拢组织、重构产品。",
+        "media": "AI 漫剧让个人创作者也能做到亿级播放，制作、分销、投流分工清晰。",
+        "platforms": "关注小米高端化、蚂蚁在 AI 时代的新位置。"
+      }
+    }
+  ],
+  "items": [
+    {
+      "id": "c4a97a4334",
+      "p": "pan-luan",
+      "date": "2026-12-10",
+      "kind": "访谈",
+      "title": "如果只剩一张 GPU，你给谁？逐句解读字节跳动架构调整",
+      "gist": "潘乱逐句解读字节从事业部重回职能化的全员信：使命改为「通过计算换智能」，抖音、豆包、即梦、MaaS 共享算力与模型底座，梁汝波亲自负责 Seed；他认为最大信号是张一鸣要重回一线。",
+      "topics": [],
+      "url": "https://www.xiaoyuzhoufm.com/episode/6b1a8afb8b841ef58e5e6d18",
+      "fid": "c4a97a4334",
+      "in": "#read=c4a97a4334"
+    },
+    {
+      "id": "2c97930731",
+      "p": "ben-thompson",
+      "date": "2026-12-10",
+      "kind": "访谈",
+      "title": "专访 Mark Gurman：报道苹果的过去与未来",
+      "gist": "Ben Thompson 访谈彭博记者 Mark Gurman：聊怎么报道苹果、苹果的风险规避，以及苹果专注 App 可能让它错过智能体未来；也谈到新 CEO John Ternus 肩上的重任（付费正文未见，仅据摘要）。",
+      "topics": [],
+      "url": "https://stratechery.com/2026/an-interview-with-mark-gurman-about-covering-apples-past-and-future/",
+      "fid": "2c97930731",
+      "in": "#read=2c97930731"
+    },
+    {
+      "id": "5f549e748d",
+      "p": "ben-thompson",
+      "date": "2026-12-09",
+      "kind": "文章",
+      "title": "iOS 与 AI、应用倒置、AI 抽象层",
+      "gist": "Ben 同意 Gurman「iOS 需为 AI 重新设计」，并认为苹果软件处境比任何人（包括苹果自己）意识到的更糟（付费正文未见，仅据摘要）。",
+      "topics": [],
+      "url": "https://stratechery.com/2026/ios-and-ai-the-app-inversion-ai-abstraction/",
+      "fid": "5f549e748d",
+      "in": "#read=5f549e748d"
+    },
+    {
+      "id": "441048dc3e",
+      "p": "doug-shapiro",
+      "date": "2026-12-09",
+      "kind": "文章",
+      "title": "好莱坞的“颠覆”会如何展开？",
+      "gist": "Shapiro 用颠覆理论和“待办任务”框架提出五个因素，判断颠覆的速度和程度：新进入者向上走的门槛、消费者采用的门槛、对质量定义的改变、高端市场的大小与持久度、在位者复制新模式的难易。",
+      "topics": [],
+      "url": "https://dougshapiro.substack.com/p/how-will-the-disruption-of-hollywood-play-out",
+      "fid": "441048dc3e",
+      "in": "#read=441048dc3e"
+    },
+    {
+      "id": "a461798baf",
+      "p": "ben-thompson",
+      "date": "2026-12-08",
+      "kind": "文章",
+      "title": "英伟达与 Mellanox 往事、取舍的现实、纽约时报收购 Letterboxd",
+      "gist": "Ben Thompson 认为英伟达收购 Mellanox 的往事本质是取舍问题，而批评英伟达的人否认这种取舍的现实；他还称纽约时报以 3.3 亿美元收购电影社区 Letterboxd 是一笔聪明的收购（正文付费，仅基于公开摘要）。",
+      "topics": [],
+      "url": "https://stratechery.com/2026/nvidia-and-the-mellanox-saga-the-reality-of-trade-offs-new-york-times-acquires-letterboxd/",
+      "fid": "a461798baf",
+      "in": "#read=a461798baf"
+    },
+    {
+      "id": "a66d662c54",
+      "p": "pan-luan",
+      "date": "2026-12-07",
+      "kind": "访谈",
+      "title": "AI Native 时代，什么样的组织能跑得更快",
+      "gist": "蔚来副总裁卢龙和 TTC 的 Max 讨论为何个人用 AI 提效而公司没变快；判断 AI Native 的办法是把 AI 拿掉看业务和账怎么变，蔚来借原有的 CBU 全员经营机制转型，只做上传下达的中层会被挤压。",
+      "topics": [],
+      "url": "https://www.xiaoyuzhoufm.com/episode/6b167afa1cf81347ed8659b6",
+      "fid": "a66d662c54",
+      "in": "#read=a66d662c54"
+    },
+    {
+      "id": "7bff1597ac",
+      "p": "ben-thompson",
+      "date": "2026-12-07",
+      "kind": "文章",
+      "title": "加密与 AI：椭圆曲线密码学与 NSA「国有化」",
+      "gist": "Ben Thompson 写了一篇密码学入门，梳理近期 AI 密码学突破中哪些已知、哪些仍不清楚，单独讨论椭圆曲线密码学，并认为 NSA 的特权地位正在发生根本性变化。",
+      "topics": [],
+      "url": "https://stratechery.com/2026/encryption-and-ai-elliptic-curve-cryptography-nsa-nationalization/",
+      "fid": "7bff1597ac",
+      "in": "#read=7bff1597ac"
+    },
+    {
+      "id": "566f80b4df",
+      "p": "doug-shapiro",
+      "date": "2026-12-07",
+      "kind": "文章",
+      "title": "你得有个“活儿”——消费者到底要媒体做什么",
+      "gist": "用“待办任务”（jobs to be done）框架解释人们为何选择某种媒体：提出五类媒体需求与情境维度，并以乐高和 Netflix 为例；认为生成式 AI 让媒体变得可流动，会大幅扩展媒体能完成的“工作”。",
+      "topics": [
+        "media",
+        "ai-business"
+      ],
+      "url": "https://dougshapiro.substack.com/p/you-gotta-have-a-j-o-b",
+      "fid": "566f80b4df",
+      "in": "#read=566f80b4df"
+    },
+    {
+      "id": "d63dd8af09",
+      "p": "ben-thompson",
+      "date": "2026-12-04",
+      "kind": "文章",
+      "title": "2026.49：智能体之问（Agent Questions）",
+      "gist": "Stratechery 每周导读：本周主线是智能体——Ben 认为“智能体电商”的现有定义太窄、重点是替你构建购物车的伙伴；AWS 用全栈打法加意外发布的开放权重模型 Ergo 承接智能体计算；Sharp China 谈中共持续清洗与美国芯片政策风波。",
+      "topics": [],
+      "url": "https://stratechery.com/2026/agent-questions/",
+      "fid": "d63dd8af09",
+      "in": "#read=d63dd8af09"
+    },
+    {
+      "id": "1a1c4a5559",
+      "p": "ben-thompson",
+      "date": "2026-12-04",
+      "kind": "访谈",
+      "title": "Sharp Tech：购物的未来、Amazon 这道坎、密码学担忧",
+      "gist": "Andrew Sharp 与 Ben 用一小时谈电商的未来：智能体购物的突破轶事、在怀疑论与末日论之间、购物作为娱乐，并提醒小商家别模仿 Amazon；结尾问答谈本周密码学担忧、Anthropic 被指改写代码、广告利弊。",
+      "topics": [],
+      "url": "https://stratechery.com/2026/sharp-tech-on-video-the-future-of-shopping-the-amazon-obstacle-cryptography-concerns/",
+      "fid": "1a1c4a5559",
+      "in": "#read=1a1c4a5559"
+    },
+    {
+      "id": "3608d262e4",
+      "p": "ben-thompson",
+      "date": "2026-12-03",
+      "kind": "访谈",
+      "title": "专访 AWS CEO Matt Garman：AWS 的过去与未来",
+      "gist": "Garman 把 AWS 的成功归于每天重新赢得客户和更优成本结构：Graviton 被前 1000 大客户中 98% 主动选用，Trainium 靠自控供应链降本；re:Invent 押注为 Agent 设计的 DuckDB 和用自动推理证明 Agent 守规则的 Greenlight。",
+      "topics": [],
+      "url": "https://stratechery.com/2026/an-interview-with-aws-ceo-matt-garman-about-awss-past-and-future/",
+      "fid": "3608d262e4",
+      "in": "#read=3608d262e4"
+    },
+    {
+      "id": "ddedc15996",
+      "p": "chris-miller",
+      "date": "2026-12-02",
+      "kind": "文章",
+      "title": "英伟达风波最大的输家是中国",
+      "gist": "Chris Miller 在《纽约时报》撰文：美国 11 月中旬出台规则堵住中国企业使用海外数据中心的漏洞，这类远程算力约占中国科技企业 AI 算力的五分之一；黄仁勋的法律与政治困境也将削弱英伟达对中国 AI 生态的长期支持。",
+      "topics": [],
+      "url": "https://chrismillersnewsletter.substack.com/p/the-biggest-casualty-of-the-nvidia",
+      "fid": "ddedc15996",
+      "in": "#read=ddedc15996"
+    },
+    {
+      "id": "693c26f8d4",
+      "p": "ben-thompson",
+      "date": "2026-12-02",
+      "kind": "文章",
+      "title": "AWS re:Invent、结构性安全与「围住」智能体",
+      "gist": "Ben Thompson 盛赞 AWS re:Invent 2026 主题演讲是近来最好之一：Garman 把 AWS 讲成为智能体时代协同设计的全栈（芯片到安全），视智能体为新的超级用户；安全上不渲染恐慌，用 Nitro 式结构性隔离解决问题，并发布开放权重模型 Ergo。",
+      "topics": [],
+      "url": "https://stratechery.com/2026/aws-reinvent-structural-security-containing-agents/",
+      "fid": "693c26f8d4",
+      "in": "#read=693c26f8d4"
+    },
+    {
+      "id": "42ed2ee778",
+      "p": "pan-luan",
+      "date": "2026-12-02",
+      "kind": "访谈",
+      "title": "要有阵地意识，不要有领地意识｜从张楠卸任聊起",
+      "gist": "借张楠卸任剪映负责人聊字节的企业文化和人才机制：火山出身的韩尚佑、支颖仍居高位，2021 年校招的曾妍凭 Seedance 技术突破走向核心；在字节持续证明自己，得到的是继续证明自己的机会。",
+      "topics": [],
+      "url": "https://www.xiaoyuzhoufm.com/episode/6b101de78b841ef58e5151b6",
+      "fid": "42ed2ee778",
+      "in": "#read=42ed2ee778"
+    },
+    {
+      "id": "222e2e4784",
+      "p": "ben-thompson",
+      "date": "2026-12-01",
+      "kind": "文章",
+      "title": "eero 企业版、AI 软件范式与 AI 软件颠覆的「中间道路」",
+      "gist": "Ben Thompson 认为 AI 写的软件将与人写软件根本不同：可以「向下构建」、只服务一个人、形式化验证、默认重写而非打补丁；他自己已让智能体通过 UniFi API 管理家庭网络，界面不再重要。",
+      "topics": [],
+      "url": "https://stratechery.com/2026/eero-enterprise-the-ai-software-paradigm-the-middle-way-of-ai-software-disruption/",
+      "fid": "222e2e4784",
+      "in": "#read=222e2e4784"
+    },
+    {
+      "id": "b5b9f4583c",
+      "p": "ben-thompson",
+      "date": "2026-11-30",
+      "kind": "文章",
+      "title": "智能体电商与「购物车构建」",
+      "gist": "Ben Thompson 认为智能体电商的关键不是谁点了购买，而是陪你把问题想清楚、再替你跨多家商店装好购物车的伙伴型智能体；消费级要免费化需靠广告，最有条件的是 Meta，但它承诺 Muse 数据不进广告系统。",
+      "topics": [],
+      "url": "https://stratechery.com/2026/agentic-commerce-and-cart-construction/",
+      "fid": "b5b9f4583c",
+      "in": "#read=b5b9f4583c"
+    },
+    {
+      "id": "5cc76b6f65",
+      "p": "jack-clark",
+      "date": "2026-11-30",
+      "kind": "文章",
+      "title": "Import AI 483：Google 自愈数据中心、自主电子工程、AI 与科学方法",
+      "gist": "Google HardwareDx 用图基础模型诊断数据中心硬件故障，GPU 停机降 18.3%、TPU 降 16.1%；FrontierEE Bench 让 AI 操作真实电子实验台，最好成绩 36.7%；MatScope 显示 AI 仍难以串起完整的自主科研流程。",
+      "topics": [],
+      "url": "https://importai.substack.com/p/import-ai-483-googles-self-healing",
+      "fid": "5cc76b6f65",
+      "in": "#read=5cc76b6f65"
+    },
+    {
+      "id": "a17e229ce4",
+      "p": "jack-clark",
+      "date": "2026-11-27",
+      "kind": "文章",
+      "title": "机器架构与“机器诠释学”的客观性危机",
+      "gist": "AI 加速科学后，人类需要投入更多精力去理解机器驱动的科研成果，他认为这会催生一门新学科“机器诠释学”，并附一篇设定在 2033 年的小说。",
+      "topics": [
+        "ai-models",
+        "science"
+      ],
+      "url": "https://x.com/jackclarkSF/status/2126380579512057911"
+    }
+  ]
+}

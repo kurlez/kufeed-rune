@@ -7,6 +7,7 @@ pub mod keys;
 pub mod labels;
 pub mod model;
 pub mod paths;
+pub mod people;
 pub mod reader;
 pub mod store;
 pub mod sync;

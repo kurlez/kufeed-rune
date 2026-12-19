@@ -136,6 +136,7 @@ pub fn sync_all(
         };
     }
     let _ = pull_search(client, db);
+    let _ = pull_people(client, db);
     let _ = db.set_meta("role", &account.role);
     let _ = pull_pub(client, db, &account.role);
     let flushed = flush_outbox(client, db).unwrap_or(0);
@@ -162,6 +163,18 @@ fn pull_feed(client: &mut Client, db: &Db) -> Result<(), String> {
         return Err("信息流是空的".into());
     }
     db.replace_feed(&feed).map_err(|e| e.to_string())
+}
+
+pub fn pull_people(client: &mut Client, db: &Db) -> Result<(), String> {
+    let resp = client.call("GET", "/people.json", None).map_err(|e| e.to_string())?;
+    if resp.status >= 400 {
+        return Ok(());
+    }
+    crate::people::parse_people(&resp.body)?;
+    db.set_meta("people_json", &resp.body).map_err(|e| e.to_string())?;
+    db.set_meta("people_cached_at", &now_ms().to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn pull_search(client: &mut Client, db: &Db) -> Result<(), String> {
@@ -702,6 +715,12 @@ pub fn precache(client: &mut Client, db: &Db, n: usize, image_max: u64) -> Resul
             }
         }
     }
+    let _ = pull_people(client, db);
+    let _ = db.set_meta("precache_done", &done.to_string());
+    let _ = db.set_meta(
+        "precache_status",
+        &format!("已预缓存 {done} 篇摘要/全文、封面，以及观点 people.json"),
+    );
     Ok(done)
 }
 
@@ -851,7 +870,7 @@ mod tests {
             },
         })
         .unwrap();
-        db.set_progress("ab32ee925d", 12, 400).unwrap();
+        assert!(db.set_progress("ab32ee925d", 12, 400).is_err());
 
         let mut jar = CookieJar::default();
         jar.ingest("__Host-df_at=tok; Path=/; Secure", "127.0.0.1", false);

@@ -144,6 +144,75 @@ impl Item {
     pub fn comment_count(&self) -> usize {
         self.comments.as_ref().map(|c| c.picks.len()).unwrap_or(0)
     }
+
+    fn raw_value(&self) -> Value {
+        serde_json::from_str(&self.raw).unwrap_or(Value::Null)
+    }
+
+    pub fn duration_label(&self) -> String {
+        str_field(&self.raw_value(), &["duration"])
+    }
+
+    pub fn duration_seconds(&self) -> i64 {
+        parse_duration_seconds(&self.duration_label())
+    }
+
+    pub fn shelf_status(&self) -> String {
+        str_field(&self.raw_value(), &["shelfStatus", "shelf_status", "status"])
+    }
+
+    pub fn book_progress(&self) -> Option<i64> {
+        let v = self.raw_value();
+        v.get("progress")
+            .and_then(Value::as_i64)
+            .or_else(|| v.get("progress").and_then(Value::as_f64).map(|n| n.round() as i64))
+    }
+
+    pub fn platform(&self) -> String {
+        str_field(&self.raw_value(), &["platform"])
+    }
+
+    pub fn series_total(&self) -> i64 {
+        self.raw_value()
+            .get("total")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    }
+
+    pub fn episodes(&self) -> Vec<(i64, String, String)> {
+        let mut out = Vec::new();
+        if let Some(Value::Array(rows)) = self.raw_value().get("episodes") {
+            for row in rows {
+                out.push((
+                    row.get("n").and_then(Value::as_i64).unwrap_or(0),
+                    str_field(row, &["url"]),
+                    str_field(row, &["part", "label"]),
+                ));
+            }
+        }
+        out
+    }
+}
+
+pub fn parse_duration_seconds(label: &str) -> i64 {
+    let parts: Vec<i64> = label
+        .split(':')
+        .filter_map(|p| p.trim().parse().ok())
+        .collect();
+    match parts.as_slice() {
+        [h, m, s] => h * 3600 + m * 60 + s,
+        [m, s] => m * 60 + s,
+        [s] => *s,
+        _ => 0,
+    }
+}
+
+pub fn progress_payload(vid: &str, t: i64, d: i64) -> serde_json::Value {
+    serde_json::json!({ "vid": vid, "t": t.max(0), "d": d.max(0) })
+}
+
+pub fn is_play_progress_id(id: &str, play_ids: &[String]) -> bool {
+    valid_progress_id(id) && play_ids.iter().any(|p| p == id)
 }
 
 #[derive(Clone, Debug, PartialEq)]

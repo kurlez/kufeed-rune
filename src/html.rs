@@ -410,6 +410,90 @@ pub fn toc_entries(doc: &HtmlDoc) -> Vec<(u8, String, String)> {
         .collect()
 }
 
+pub fn reader_font_px(level: u8) -> f32 {
+    match level {
+        0 => 14.0,
+        1 => 16.0,
+        2 => 18.0,
+        _ => 20.0,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TocJump {
+    pub level: u8,
+    pub id: String,
+    pub title: String,
+    pub y: f32,
+}
+
+/// Estimate each heading's vertical offset from the top of the reader scroll content.
+pub fn heading_offsets(doc: &HtmlDoc, font_px: f32, chrome_h: f32) -> Vec<TocJump> {
+    let lh = (font_px * 1.7).max(font_px + 6.0);
+    let mut y = chrome_h.max(0.0);
+    let mut out = Vec::new();
+    for block in &doc.blocks {
+        match block {
+            HtmlBlock::Heading { level, id, text } => {
+                if *level <= 3 && !text.is_empty() {
+                    out.push(TocJump {
+                        level: *level,
+                        id: if id.is_empty() { text.clone() } else { id.clone() },
+                        title: text.clone(),
+                        y,
+                    });
+                }
+                y += if *level <= 1 { font_px * 2.1 } else { font_px * 1.65 } + 12.0;
+            }
+            HtmlBlock::Paragraph { text, .. } => {
+                y += wrap_lines(text, font_px) * lh + 12.0;
+            }
+            HtmlBlock::List { items, .. } => {
+                for item in items {
+                    y += wrap_lines(item, font_px) * lh + 6.0;
+                }
+                y += 8.0;
+            }
+            HtmlBlock::Quote { text } => y += wrap_lines(text, font_px) * lh + 24.0,
+            HtmlBlock::Code { text, .. } => {
+                y += text.lines().count().max(1) as f32 * (font_px + 4.0) + 24.0;
+            }
+            HtmlBlock::Table { rows, .. } => {
+                y += (rows.len() as f32 + 1.0) * (lh + 8.0) + 12.0;
+            }
+            HtmlBlock::Meta { rows } => y += rows.len() as f32 * (font_px + 8.0) + 8.0,
+            HtmlBlock::Image { .. } => y += 280.0,
+            HtmlBlock::Rule => y += 16.0,
+            HtmlBlock::Callout { text, .. } => y += wrap_lines(text, font_px) * lh + 28.0,
+        }
+    }
+    out
+}
+
+pub fn apply_toc_jump(jumps: &[TocJump], needle: &str) -> Option<f32> {
+    jumps
+        .iter()
+        .find(|j| j.id == needle || j.title == needle)
+        .map(|j| j.y)
+}
+
+pub fn active_heading(jumps: &[TocJump], scroll_y: f32) -> Option<&TocJump> {
+    let mut current = jumps.first();
+    for jump in jumps {
+        if jump.y <= scroll_y + 28.0 {
+            current = Some(jump);
+        } else {
+            break;
+        }
+    }
+    current
+}
+
+fn wrap_lines(text: &str, font_px: f32) -> f32 {
+    let chars_per_line = (720.0 / (font_px * 0.92)).max(18.0);
+    ((text.chars().count() as f32) / chars_per_line).ceil().max(1.0)
+}
+
 pub fn html_to_markdown(html: &str) -> String {
     let doc = parse_html(html);
     let mut out = String::new();
@@ -642,5 +726,17 @@ mod tests {
         assert!(visible.contains("引用文字"));
         assert_eq!(doc.image_keys(), vec!["abc".to_string()]);
         assert!(doc.blocks.iter().any(|b| matches!(b, HtmlBlock::Table { .. })));
+    }
+
+    #[test]
+    fn heading_offsets_increase_and_jump_maps_to_later_heading() {
+        let doc = parse_html("<h2 id=\"a\">第一章</h2><p>一段足够长的正文，用来把后面的标题推下去。</p><h2 id=\"b\">第二章</h2><p>结尾。</p>");
+        let jumps = heading_offsets(&doc, 16.0, 120.0);
+        assert_eq!(jumps.len(), 2);
+        assert!(jumps[1].y > jumps[0].y);
+        let y = apply_toc_jump(&jumps, "b").unwrap();
+        assert_eq!(y, jumps[1].y);
+        assert_eq!(reader_font_px(0), 14.0);
+        assert_eq!(reader_font_px(3), 20.0);
     }
 }

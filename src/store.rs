@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::model::{
     Item, ParsedFeed, ProgressRec, ReadOp, ReadRec, Source, TodoDraft, TodoItem, TodoOp, Topic,
-    apply_todo_op, clean_draft, todo_op_json, valid_progress_id, valid_read_id,
+    apply_todo_op, clean_draft, todo_op_json, valid_read_id,
 };
 use crate::paths::{fnv_key, now_ms, restrict_dir, restrict_file};
 
@@ -167,7 +167,7 @@ impl Db {
         // Article scroll pixels must never be posted as video progress.
         self.conn
             .execute("DELETE FROM outbox WHERE kind='progress'", [])?;
-        self.conn.pragma_update(None, "user_version", 2i64)?;
+        self.conn.pragma_update(None, "user_version", 3i64)?;
         Ok(())
     }
 
@@ -468,17 +468,37 @@ impl Db {
         Ok(())
     }
 
+    pub fn play_ids(&self) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .load_items()?
+            .into_iter()
+            .map(|it| it.play_id)
+            .filter(|id| !id.is_empty())
+            .collect())
+    }
+
     pub fn set_progress(&self, id: &str, t: i64, d: i64) -> Result<(), StoreError> {
-        if !valid_progress_id(id) {
-            return Err(StoreError("bad progress".into()));
+        self.set_video_progress(id, t, d)
+    }
+
+    /// `/api/progress` is only for video `play.id`, with `t`/`d` in seconds.
+    pub fn set_video_progress(&self, play_id: &str, t: i64, d: i64) -> Result<(), StoreError> {
+        let play_ids = self.play_ids()?;
+        if !crate::model::is_play_progress_id(play_id, &play_ids) {
+            return Err(StoreError("progress is only for play.id".into()));
         }
         let t = t.clamp(0, 1_000_000);
         let d = d.clamp(0, 1_000_000);
+        let payload = crate::model::progress_payload(play_id, t, d).to_string();
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO progress(id, t, d, updated_at, dirty) VALUES(?1,?2,?3,?4,1)
              ON CONFLICT(id) DO UPDATE SET t=excluded.t, d=excluded.d, updated_at=excluded.updated_at, dirty=1",
-            params![id, t, d, now_ms()],
+            params![play_id, t, d, now_ms()],
+        )?;
+        tx.execute(
+            "INSERT INTO outbox(kind, entity, payload, created_at) VALUES('progress', ?1, ?2, ?3)",
+            params![play_id, payload, now_ms()],
         )?;
         tx.commit()?;
         Ok(())
@@ -857,11 +877,11 @@ mod tests {
     fn schema_roundtrip_and_chinese_search() {
         let home = tmp();
         let db = Db::open(&home).unwrap();
-        assert_eq!(db.user_version().unwrap(), 2);
+        assert_eq!(db.user_version().unwrap(), 3);
         let feed = parse_feed(include_str!("../fixtures/sample_items.json")).unwrap();
         db.replace_feed(&feed).unwrap();
         let again = Db::open(&home).unwrap();
-        assert_eq!(again.user_version().unwrap(), 2);
+        assert_eq!(again.user_version().unwrap(), 3);
         let items = again.load_items().unwrap();
         assert_eq!(items.len(), 3);
         assert_eq!(items.iter().find(|i| i.id == "a8b2f6f851").unwrap().restricted, true);

@@ -9,14 +9,15 @@ use rune::{
 };
 use rune_kit::{
     math, Button, ButtonVariant, ControlSize, Dialog, Kit, Markdown, MissingImage, PaletteSeed,
-    SegmentedControl, Switch, TextInput, glyphs,
+    MarkdownStyle, SegmentedControl, Switch, TextInput, glyphs,
 };
 
 use crate::keys::{self, Command};
 
 use crate::api::{CookieJar, Client};
 use crate::demo;
-use crate::model::{Item, ReadRec, TodoItem, Topic};
+use crate::model::{Item, ProgressRec, ReadRec, TodoItem, Topic};
+use crate::people::PeopleDoc;
 use crate::paths::{
     absolute_url, app_home, fnv_key, headless_capture, migrate_legacy_default_server, now_ms,
     open_external, DEFAULT_IMAGE_MAX, DEFAULT_PRECACHE, DEFAULT_SERVER, MIRROR_SERVER,
@@ -110,6 +111,11 @@ pub struct AppState {
     reader_theme: String,
     reader_opened_at: i64,
     precache_all: bool,
+    toc_active: String,
+    people: PeopleDoc,
+    people_topic: String,
+    people_person: String,
+    progress: HashMap<String, ProgressRec>,
 }
 
 impl AppState {
@@ -167,6 +173,11 @@ impl AppState {
             reader_theme: "paper".into(),
             reader_opened_at: 0,
             precache_all: false,
+            toc_active: String::new(),
+            people: PeopleDoc::default(),
+            people_topic: String::new(),
+            people_person: String::new(),
+            progress: HashMap::new(),
         }
     }
 }
@@ -262,6 +273,12 @@ fn reload_db(s: &mut AppState, db: &Db) {
     s.todos = db.load_todos().unwrap_or_default();
     s.docs = db.load_documents().unwrap_or_default();
     s.image_usage = db.image_usage().unwrap_or(0);
+    s.progress = db.load_progress().unwrap_or_default();
+    if let Ok(Some(raw)) = db.meta("people_json") {
+        if let Ok(doc) = crate::people::parse_people(&raw) {
+            s.people = doc;
+        }
+    }
 }
 
 fn setup(s: &mut AppState, waker: Waker) {
@@ -389,6 +406,38 @@ fn reader_title_style() -> TextStyle {
 
 fn body_style() -> TextStyle {
     TextStyle::new(14.0, 400.0).lh(23.0)
+}
+
+fn reader_px(s: &AppState) -> f32 {
+    crate::html::reader_font_px(s.reader_font)
+}
+
+fn reader_body_style(s: &AppState) -> TextStyle {
+    let px = reader_px(s);
+    TextStyle::new(px, 400.0).lh(px * 1.7)
+}
+
+fn reader_heading_style(s: &AppState, level: u8) -> TextStyle {
+    let px = reader_px(s);
+    let size = if level <= 1 {
+        px + 8.0
+    } else if level == 2 {
+        px + 4.0
+    } else {
+        px + 2.0
+    };
+    TextStyle::new(size, 650.0).lh(size * 1.35)
+}
+
+fn reader_md_style(s: &AppState, k: &Kit) -> MarkdownStyle {
+    let px = reader_px(s);
+    let body = TextStyle::new(px, 400.0).lh(px * 1.7);
+    MarkdownStyle::from_kit(k)
+        .body_font(body)
+        .heading_font(1, TextStyle::new(px + 8.0, 650.0).lh((px + 8.0) * 1.3))
+        .heading_font(2, TextStyle::new(px + 4.0, 640.0).lh((px + 4.0) * 1.3))
+        .heading_font(3, TextStyle::new(px + 2.0, 620.0).lh((px + 2.0) * 1.3))
+        .code_block_font(TextStyle::new((px - 1.0).max(12.0), 400.0).lh(px * 1.5))
 }
 
 fn meta_style() -> TextStyle {
@@ -535,7 +584,7 @@ fn sidebar(s: &AppState, k: &Kit) -> El {
         .child(nav_item(s, k, "专题", &ICON_TOPIC, Page::Topics, current, Some(s.topics.len())))
         .child(nav_item(s, k, "待办 / 收藏", &ICON_TODO, Page::Todo, current, Some(todos)))
         .child(nav_item(s, k, "已读", &ICON_FEED, Page::Done, current, None))
-        .child(nav_item(s, k, "观点", &ICON_TOPIC, Page::Opinions, current, None))
+        .child(nav_item(s, k, "观点", &ICON_TOPIC, Page::Opinions, current, Some(s.people.people.len())))
         .child(nav_item(s, k, "设置", &ICON_SETTINGS, Page::Settings, current, None))
         .child(el().grow(1.0))
         .child(
@@ -634,13 +683,167 @@ fn done_view(s: &AppState, k: &Kit) -> El {
 }
 
 fn opinions_view(s: &AppState, k: &Kit) -> El {
-    let _ = s;
+    if s.people.people.is_empty() && s.people.items.is_empty() {
+        return col()
+            .w_full()
+            .grow(1.0)
+            .padding(24.0)
+            .child(text("观点").font(reader_title_style()).color(k.c.text_strong))
+            .child(text("还没有缓存观点数据。同步后会拉取 /people.json，离线也能查看作者与观点。").font(body_style()).color(k.c.text_weak).wrap());
+    }
+    let mut chips = row().gap(6.0).items_center().flex_wrap();
+    let all_active = s.people_topic.is_empty();
+    chips = chips.child(
+        Button::new("全部话题")
+            .variant(if all_active { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut AppState| {
+                s.people_topic.clear();
+            })
+            .build(k),
+    );
+    for topic in &s.people.topics {
+        let key = topic.key.clone();
+        let active = s.people_topic == topic.key;
+        let label = if topic.emoji.is_empty() {
+            topic.label.clone()
+        } else {
+            format!("{} {}", topic.emoji, topic.label)
+        };
+        chips = chips.child(
+            Button::new(label)
+                .variant(if active { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    s.people_topic = key.clone();
+                })
+                .build(k),
+        );
+    }
+    let mut author_chips = row().gap(6.0).items_center().flex_wrap();
+    for person in &s.people.people {
+        let pid = person.id.clone();
+        let active = s.people_person == person.id;
+        author_chips = author_chips.child(
+            Button::new(person.name.clone())
+                .variant(if active { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    if s.people_person == pid {
+                        s.people_person.clear();
+                    } else {
+                        s.people_person = pid.clone();
+                    }
+                })
+                .build(k),
+        );
+    }
+    let mut authors = col().w_full().gap(8.0);
+    authors = authors.child(text("作者").font(title_style()).color(k.c.text_strong));
+    for person in &s.people.people {
+        if !s.people_topic.is_empty()
+            && !person.views.contains_key(&s.people_topic)
+            && !s.people.items.iter().any(|it| it.person == person.id && it.topics.iter().any(|t| t == &s.people_topic))
+        {
+            continue;
+        }
+        let pid = person.id.clone();
+        let selected = s.people_person == person.id;
+        let view_line = if s.people_topic.is_empty() {
+            person.summary.clone()
+        } else {
+            person
+                .views
+                .get(&s.people_topic)
+                .cloned()
+                .unwrap_or_else(|| person.summary.clone())
+        };
+        authors = authors.child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .padding(10.0)
+                .radius(12.0)
+                .fill(if selected { k.alpha(k.c.text_accent, 0.10) } else { card_fill(s, k) })
+                .border(1.0, hairline(s, k))
+                .on_press(move |s: &mut AppState| {
+                    if s.people_person == pid {
+                        s.people_person.clear();
+                    } else {
+                        s.people_person = pid.clone();
+                    }
+                })
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(text(person.name.clone()).font(title_style()).color(k.c.text_strong))
+                        .child(text(person.zh.clone()).font(meta_style()).color(k.c.text_muted))
+                        .child(el().grow(1.0))
+                        .child(meta_pill(&format!("{} 条", person.n), k, s))
+                        .child(text(person.latest.clone()).font(meta_style()).color(k.c.text_muted)),
+                )
+                .child(text(person.bio.clone()).font(meta_style()).color(k.c.text_weak).wrap())
+                .child(text(view_line).font(body_style()).color(k.c.text_strong).wrap().max_lines(2)),
+        );
+    }
+    let mut views = col().w_full().gap(8.0);
+    views = views.child(text("观点列表").font(title_style()).color(k.c.text_strong));
+    for item in s.people.filtered_items(&s.people_topic, &s.people_person) {
+        let fid = item.fid.clone();
+        let url = item.url.clone();
+        let in_feed = s.items.iter().any(|it| it.id == fid);
+        views = views.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .padding(12.0)
+                .radius(12.0)
+                .fill(card_fill(s, k))
+                .border(1.0, hairline(s, k))
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    if in_feed && !fid.is_empty() {
+                        open_article(s, &fid, tx);
+                    } else if !url.is_empty() {
+                        open_external(&url);
+                    }
+                })
+                .child(text(item.title.clone()).font(title_style()).color(k.c.text_strong).wrap())
+                .child(
+                    text(format!(
+                        "{} · {} · {}",
+                        s.people.person(&item.person).map(|p| p.name.as_str()).unwrap_or(&item.person),
+                        item.kind,
+                        item.date
+                    ))
+                    .font(meta_style())
+                    .color(k.c.text_muted),
+                )
+                .child(text(item.gist.clone()).font(body_style()).color(k.c.text_weak).wrap().max_lines(2)),
+        );
+    }
     col()
         .w_full()
         .grow(1.0)
-        .padding(24.0)
-        .child(text("观点").font(reader_title_style()).color(k.c.text_strong))
-        .child(text("当前信息流里还没有独立的观点数据。同步后如果服务器提供 people 列表，会显示在这里。").font(body_style()).color(k.c.text_weak).wrap())
+        .min_h(0.0)
+        .child(
+            col()
+                .key("people-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    col()
+                        .w_full()
+                        .gap(14.0)
+                        .padding(24.0)
+                        .child(text("观点").font(reader_title_style()).color(k.c.text_strong))
+                        .child(chips)
+                        .child(author_chips)
+                        .child(views)
+                        .child(authors),
+                ),
+        )
 }
 
 fn lightbox_overlay(s: &AppState, k: &Kit) -> El {
@@ -994,7 +1197,7 @@ fn feed_view(s: &AppState, k: &Kit) -> El {
                         .growth(GrowthSpec::default())
                         .virtual_rows(
                             feed_entries(s).len(),
-                            210.0,
+                            248.0,
                             |s: &AppState, i| {
                                 feed_entries(s)
                                     .get(i)
@@ -1147,20 +1350,17 @@ fn topic_feed_card(s: &AppState, topic_id: &str, items: &[String]) -> El {
     let title = topic.map(|t| t.title.clone()).unwrap_or_else(|| "专题".into());
     let narrative = topic.map(|t| t.narrative.clone()).unwrap_or_default();
     let open_id = topic_id.to_string();
-    let mut card = col()
-        .key(format!("feed-topic-{topic_id}"))
+    let mut inner = col()
         .w_full()
         .gap(8.0)
-        .px(24.0)
-        .py(6.0)
+        .padding(14.0)
+        .radius(14.0)
+        .fill(card_fill(s, &k))
+        .border(1.0, hairline(s, &k))
         .child(
             col()
                 .w_full()
                 .gap(8.0)
-                .padding(14.0)
-                .radius(14.0)
-                .fill(card_fill(s, &k))
-                .border(1.0, hairline(s, &k))
                 .on_press(move |s: &mut AppState| {
                     s.open_topic = open_id.clone();
                     s.page = Page::Topic;
@@ -1174,19 +1374,26 @@ fn topic_feed_card(s: &AppState, topic_id: &str, items: &[String]) -> El {
                         .child(meta_pill(&format!("{} 篇", items.len()), &k, s)),
                 )
                 .child(text(narrative).font(body_style()).color(k.c.text_weak).wrap().max_lines(3)),
-        );
+        )
+        .child(el().w_full().h(1.0).fill(hairline(s, &k)));
     for id in items.iter().take(3) {
         if let Some(item) = s.items.iter().find(|it| &it.id == id) {
-            card = card.child(
-                text(format!("· {}", item.title))
+            let open_id = item.id.clone();
+            inner = inner.child(
+                text(item.title.clone())
                     .font(meta_style())
-                    .color(k.c.text_muted)
+                    .color(k.c.text_accent)
                     .wrap()
-                    .px(28.0),
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| open_article(s, &open_id, tx)),
             );
         }
     }
-    card
+    col()
+        .key(format!("feed-topic-{topic_id}"))
+        .w_full()
+        .px(24.0)
+        .py(6.0)
+        .child(inner)
 }
 
 fn visible_ids(s: &AppState) -> Vec<String> {
@@ -1337,7 +1544,13 @@ fn feed_row(s: &AppState, index: usize) -> El {
                                 .gap(6.0)
                                 .items_center()
                                 .child(meta_pill(&crate::labels::source_label(&item.source), &k, s))
-                                .child(meta_pill(crate::labels::kind_label(&item.kind), &k, s))
+                                .child(if crate::labels::source_label(&item.source) == crate::labels::kind_label(&item.kind)
+                                    || crate::labels::source_label(&item.source) == item.category
+                                {
+                                    el().w(0.0)
+                                } else {
+                                    meta_pill(crate::labels::kind_label(&item.kind), &k, s)
+                                })
                                 .child(if item.rt > 0 {
                                     meta_pill(&format!("约 {} 分钟", item.rt), &k, s)
                                 } else {
@@ -1370,6 +1583,7 @@ fn feed_row(s: &AppState, index: usize) -> El {
                                     text("未读").font(meta_style()).color(k.c.text_accent)
                                 }),
                         )
+                        .child(media_card_line(item, s, &k))
                         .child(
                             text(item.takeaway.clone())
                                 .font(body_style())
@@ -1425,6 +1639,49 @@ fn feed_row(s: &AppState, index: usize) -> El {
                         ),
                 ),
         )
+}
+
+fn media_card_line(item: &Item, s: &AppState, k: &Kit) -> El {
+    let mut bits = Vec::new();
+    match item.kind.as_str() {
+        "video" | "podcast" => {
+            if !item.duration_label().is_empty() {
+                bits.push(format!("时长 {}", item.duration_label()));
+            }
+            if !item.play_id.is_empty() {
+                if let Some(rec) = s.progress.get(&item.play_id) {
+                    bits.push(format!("看到 {} 秒", rec.t));
+                }
+            }
+        }
+        "book" => {
+            if let Some(pct) = item.book_progress() {
+                bits.push(format!("阅读进度 {pct}%"));
+            }
+            if !item.shelf_status().is_empty() {
+                bits.push(item.shelf_status());
+            }
+            if !item.weread.is_empty() {
+                bits.push("微信读书".into());
+            }
+        }
+        "series" => {
+            if !item.platform().is_empty() {
+                bits.push(item.platform());
+            }
+            let total = item.series_total();
+            let n = item.episodes().len() as i64;
+            if total > 0 || n > 0 {
+                bits.push(format!("剧集 {}/{}", n.max(0), if total > 0 { total } else { n }));
+            }
+        }
+        _ => {}
+    }
+    if bits.is_empty() {
+        el().h(0.0)
+    } else {
+        text(bits.join(" · ")).font(meta_style()).color(k.c.text_muted).wrap()
+    }
 }
 
 fn meta_pill(label: &str, k: &Kit, s: &AppState) -> El {
@@ -1624,14 +1881,7 @@ fn reader_view(s: &AppState, k: &Kit) -> El {
                                 .gap(14.0)
                                 .px(28.0)
                                 .py(12.0)
-                                .child(
-                                    row()
-                                        .gap(8.0)
-                                        .items_center()
-                                        .child(meta_pill(&crate::labels::source_label(&source), k, s))
-                                        .child(meta_pill(&category, k, s))
-                                        .child(text(date).font(meta_style()).color(k.c.text_muted)),
-                                )
+                                .child(reader_header_pills(s, k, item, &source, &category, &date))
                                 .child(if show_title {
                                     text(title)
                                         .font(reader_title_style())
@@ -1641,6 +1891,7 @@ fn reader_view(s: &AppState, k: &Kit) -> El {
                                     el().h(0.0)
                                 })
                                 .child(reader_meta_line(s, k, item))
+                                .child(media_reader_panel(s, k, item))
                                 .child(comments_block(s, k, item))
                                 .child(if no_reader {
                                     no_reader_card(s, k, item)
@@ -1808,22 +2059,79 @@ fn persist_reader_prefs(s: &AppState) {
     }
 }
 
+fn reader_header_pills(s: &AppState, k: &Kit, item: Option<&Item>, source: &str, category: &str, date: &str) -> El {
+    let kind = item.map(|it| it.kind.as_str()).unwrap_or("");
+    let mut row_el = row().gap(8.0).items_center();
+    for pill in crate::labels::header_pills(source, category, kind) {
+        row_el = row_el.child(meta_pill(&pill, k, s));
+    }
+    if let Some(item) = item {
+        if let Some(topic_id) = item.topic_ids.first() {
+            if let Some(topic) = s.topics.iter().find(|t| &t.id == topic_id) {
+                let open = topic.id.clone();
+                let title = topic.title.clone();
+                row_el = row_el.child(
+                    el()
+                        .px(7.0)
+                        .py(2.0)
+                        .radius(7.0)
+                        .fill(k.alpha(k.c.text_accent, 0.10))
+                        .on_press(move |s: &mut AppState| {
+                            s.open_topic = open.clone();
+                            s.page = Page::Topic;
+                        })
+                        .child(text(title).font(meta_style()).color(k.c.text_accent)),
+                );
+            }
+        }
+    }
+    row_el.child(text(date.to_string()).font(meta_style()).color(k.c.text_muted))
+}
+
 fn toc_panel(s: &AppState, k: &Kit, body: &str) -> El {
     if !s.toc_open {
         return el().h(0.0);
     }
     let doc = crate::html::parse_html(body);
+    let jumps = crate::html::heading_offsets(&doc, reader_px(s), reader_chrome_h(s));
+    let active = crate::html::active_heading(&jumps, s.scroll_y)
+        .map(|j| j.id.clone())
+        .unwrap_or_else(|| s.toc_active.clone());
     let mut panel = col().w_full().gap(4.0).padding(10.0).fill(card_fill(s, k));
     panel = panel.child(text("目录").font(title_style()).color(k.c.text_strong));
-    for (level, _id, title) in crate::html::toc_entries(&doc) {
+    for jump in jumps {
+        let needle = jump.id.clone();
+        let y = jump.y;
+        let is_active = active == jump.id || s.toc_active == jump.id;
         panel = panel.child(
-            text(format!("{}{}", "  ".repeat(level.saturating_sub(1) as usize), title))
+            text(format!("{}{}", "  ".repeat(jump.level.saturating_sub(1) as usize), jump.title))
                 .font(meta_style())
-                .color(k.c.text_accent)
-                .wrap(),
+                .color(if is_active { k.c.text_strong } else { k.c.text_accent })
+                .wrap()
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.toc_active = needle.clone();
+                    s.restore_y = Some(y);
+                    tx.scroll_to_y("reader-scroll", y);
+                }),
         );
     }
     panel
+}
+
+fn reader_chrome_h(s: &AppState) -> f32 {
+    let mut h = 12.0 + 28.0 + 72.0 + 28.0;
+    if let Some(item) = s.items.iter().find(|it| it.id == s.open_id) {
+        if !item.takeaway.is_empty() {
+            h += 78.0;
+        }
+        if item.comment_count() > 0 {
+            h += if s.comments_open { 220.0 } else { 52.0 };
+        }
+        if item.kind == "video" || item.kind == "podcast" || item.kind == "book" || item.kind == "series" {
+            h += 88.0;
+        }
+    }
+    h
 }
 
 fn reader_meta_line(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
@@ -1835,12 +2143,25 @@ fn reader_meta_line(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
     if !item.author.is_empty() {
         bits.push(item.author.clone());
     }
+    if !item.date.is_empty() {
+        bits.push(item.date.clone());
+    }
     let mut block = col().w_full().gap(8.0);
     if !bits.is_empty() {
         block = block.child(text(bits.join(" · ")).font(meta_style()).color(k.c.text_muted));
     }
     if !item.takeaway.is_empty() {
-        block = block.child(text(item.takeaway.clone()).font(body_style()).color(k.c.text_weak).wrap());
+        block = block.child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .padding(12.0)
+                .radius(10.0)
+                .fill(card_fill(s, k))
+                .border_sides([0.0, 0.0, 0.0, 3.0], k.c.text_accent)
+                .child(text("核心要点 / Takeaway").font(meta_style()).color(k.c.text_accent))
+                .child(text(item.takeaway.clone()).font(reader_body_style(s)).color(k.c.text_weak).wrap()),
+        );
     }
     if let Some(fail) = s.docs.get(&(item.id.clone(), "webFail".into())) {
         if crate::html::looks_like_html(fail) {
@@ -1849,6 +2170,104 @@ fn reader_meta_line(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
         }
     }
     block
+}
+
+fn media_reader_panel(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
+    let Some(item) = item else { return el().h(0.0) };
+    if !matches!(item.kind.as_str(), "video" | "podcast" | "book" | "series") {
+        return el().h(0.0);
+    }
+    let mut card = col()
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(12.0)
+        .fill(card_fill(s, k))
+        .border(1.0, hairline(s, k));
+    card = card.child(media_card_line(item, s, k));
+    if item.kind == "video" || item.kind == "podcast" {
+        let play_id = item.play_id.clone();
+        let duration = item.duration_seconds().max(1);
+        let url = item.url.clone();
+        if !play_id.is_empty() {
+            let seen = s.progress.get(&play_id).map(|r| r.t).unwrap_or(0);
+            card = card.child(
+                text(format!("播放进度 {seen} / {duration} 秒"))
+                    .font(meta_style())
+                    .color(k.c.text_muted),
+            );
+            let play_for_btn = play_id.clone();
+            card = card.child(
+                Button::new("记下看到这里（+30 秒）")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| {
+                        let next = s.progress.get(&play_for_btn).map(|r| r.t).unwrap_or(0) + 30;
+                        save_play_progress(s, &play_for_btn, next, duration);
+                    })
+                    .build(k),
+            );
+        }
+        if !url.is_empty() {
+            card = card.child(
+                Button::new("打开播放页")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |_s: &mut AppState| open_external(&url))
+                    .build(k),
+            );
+        }
+    }
+    if item.kind == "book" {
+        if !item.weread.is_empty() {
+            let url = item.weread.clone();
+            card = card.child(
+                Button::new("在微信读书打开")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |_s: &mut AppState| open_external(&url))
+                    .build(k),
+            );
+        }
+    }
+    if item.kind == "series" {
+        for (n, url, part) in item.episodes().into_iter().take(8) {
+            let label = if part.is_empty() {
+                format!("第 {n} 集")
+            } else {
+                format!("第 {n} 集 · {part}")
+            };
+            card = card.child(
+                text(label)
+                    .font(meta_style())
+                    .color(k.c.text_accent)
+                    .on_press(move |_s: &mut AppState| open_external(&url)),
+            );
+        }
+    }
+    card
+}
+
+fn save_play_progress(s: &mut AppState, play_id: &str, t: i64, d: i64) {
+    if play_id.is_empty() {
+        return;
+    }
+    s.progress.insert(
+        play_id.to_string(),
+        ProgressRec {
+            t,
+            d,
+            updated_at: now_ms(),
+            dirty: true,
+        },
+    );
+    if s.demo {
+        return;
+    }
+    if let Ok(db) = Db::open(&s.home) {
+        let _ = db.set_video_progress(play_id, t, d);
+        s.progress = db.load_progress().unwrap_or_default();
+    }
 }
 
 fn comments_block(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
@@ -1990,41 +2409,29 @@ fn reader_body(s: &AppState, k: &Kit, body: &str, tab_key: &str) -> El {
             html = crate::html::html_to_markdown(body);
         }
         let _ = tab_key;
-        let mut body_col = col().w_full().gap(12.0).child(
-            Markdown::new(html)
-                .key(format!("html-{}-{}", s.open_id, s.reader_tab))
-                .selectable(true)
-                .windowed(true)
-                .missing_image(MissingImage::AltText)
-                .images(|src| md_images().lock().ok().and_then(|m| m.get(src).cloned()))
-                .on_link(|_s: &mut AppState, url| open_external(url))
-                .build(k),
-        );
-        // Keep a visible inline image strip so cached shard images are never dropped
-        // if the markdown image hook misses a key.
-        for key in crate::html::parse_html(body).image_keys() {
-            let lookup = format!("img:{key}");
-            if let Some(img) = s.images.get(&lookup) {
-                let open_key = lookup.clone();
-                body_col = body_col.child(
-                    el()
-                        .w_full()
-                        .h(280.0)
-                        .pixels_fit(img.pixels(), SurfaceFit::Fit)
-                        .on_press(move |s: &mut AppState| {
-                            s.lightbox = Some((open_key.clone(), String::new()));
-                        }),
-                );
-            }
+        let _ = html;
+        let mut doc = crate::html::parse_html(body);
+        if let Some(item) = s.items.iter().find(|it| it.id == s.open_id) {
+            crate::html::strip_duplicate_title(&mut doc, &item.title);
         }
-        return body_col;
+        // Native blocks keep each inline image in document order and scale with A-/A+.
+        return render_html_doc(s, k, &doc);
     }
+    let style = reader_md_style(s, k);
     Markdown::new(body.to_string())
-        .key(format!("md-{}-{}", s.open_id, s.reader_tab))
+        .key(format!("md-{}-{}-{}", s.open_id, s.reader_tab, s.reader_font))
+        .style(style)
         .selectable(true)
         .windowed(true)
         .missing_image(MissingImage::AltText)
         .images(|src| md_images().lock().ok().and_then(|m| m.get(src).cloned()))
+        .image_frame(|el, frame| {
+            let src = frame.src.to_string();
+            let alt = frame.alt.to_string();
+            el.on_press(move |s: &mut AppState| {
+                s.lightbox = Some((src.clone(), alt.clone()));
+            })
+        })
         .on_link(|_s: &mut AppState, url| open_external(url))
         .build(k)
 }
@@ -2040,43 +2447,40 @@ fn render_html_doc(s: &AppState, k: &Kit, doc: &crate::html::HtmlDoc) -> El {
 fn render_html_block(s: &AppState, k: &Kit, block: &crate::html::HtmlBlock, index: usize) -> El {
     use crate::html::HtmlBlock::*;
     match block {
-        Heading { level, text: body, .. } => text(body.clone())
-            .font(if *level <= 1 {
-                reader_title_style()
-            } else if *level == 2 {
-                title_style()
-            } else {
-                body_style()
-            })
+        Heading { level, id, text: body } => text(body.clone())
+            .font(reader_heading_style(s, *level))
             .color(k.c.text_strong)
             .wrap()
-            .key(format!("html-h-{index}")),
+            .key(if id.is_empty() {
+                format!("html-h-{index}")
+            } else {
+                format!("toc-{id}")
+            }),
         Paragraph { text: body, links } => {
-            let mut col_el = col().w_full().gap(4.0).child(
-                text(body.clone()).font(body_style()).color(k.c.text_strong).wrap(),
-            );
+            let mut md = body.clone();
             for (label, href) in links {
-                let url = href.clone();
-                let shown = if label.is_empty() { href.clone() } else { label.clone() };
-                col_el = col_el.child(
-                    text(shown)
-                        .font(meta_style())
-                        .color(k.c.text_accent)
-                        .wrap()
-                        .on_press(move |_s: &mut AppState| open_external(&url)),
-                );
+                if !label.is_empty() && md.contains(label) {
+                    md = md.replacen(label, &format!("[{label}]({href})"), 1);
+                }
             }
-            col_el
+            Markdown::new(md)
+                .key(format!("html-p-{index}-{}", s.reader_font))
+                .style(reader_md_style(s, k))
+                .selectable(true)
+                .on_link(|_s: &mut AppState, url| open_external(url))
+                .build(k)
         }
         List { ordered, items } => {
             let mut list = col().w_full().gap(6.0);
             for (i, item) in items.iter().enumerate() {
                 let mark = if *ordered { format!("{}. ", i + 1) } else { "• ".into() };
                 list = list.child(
-                    text(format!("{mark}{item}"))
-                        .font(body_style())
-                        .color(k.c.text_strong)
-                        .wrap(),
+                    Markdown::new(format!("{mark}{item}"))
+                        .key(format!("html-li-{index}-{i}-{}", s.reader_font))
+                        .style(reader_md_style(s, k))
+                        .selectable(true)
+                        .on_link(|_s: &mut AppState, url| open_external(url))
+                        .build(k),
                 );
             }
             list
@@ -2086,7 +2490,13 @@ fn render_html_block(s: &AppState, k: &Kit, block: &crate::html::HtmlBlock, inde
             .padding(12.0)
             .border(1.0, hairline(s, k))
             .fill(card_fill(s, k))
-            .child(text(body.clone()).font(body_style()).color(k.c.text_weak).wrap()),
+            .child(
+                Markdown::new(body.clone())
+                    .key(format!("html-q-{index}-{}", s.reader_font))
+                    .style(reader_md_style(s, k))
+                    .selectable(true)
+                    .build(k),
+            ),
         Code { text: body, .. } => col()
             .w_full()
             .padding(12.0)
@@ -2095,10 +2505,10 @@ fn render_html_block(s: &AppState, k: &Kit, block: &crate::html::HtmlBlock, inde
         Table { headers, rows } => {
             let mut table = col().w_full().gap(4.0);
             if !headers.is_empty() {
-                table = table.child(html_table_row(headers, k, true));
+                table = table.child(html_table_row(s, headers, k, true));
             }
             for row_cells in rows {
-                table = table.child(html_table_row(row_cells, k, false));
+                table = table.child(html_table_row(s, row_cells, k, false));
             }
             table
         }
@@ -2118,12 +2528,20 @@ fn render_html_block(s: &AppState, k: &Kit, block: &crate::html::HtmlBlock, inde
         Image { key, src, alt } => {
             let lookup = if !key.is_empty() { format!("img:{key}") } else { src.clone() };
             if let Some(img) = s.images.get(&lookup) {
-                let dims = None::<(f32, f32)>;
-                let height = dims.map(|(_, h)| h).unwrap_or(240.0);
+                let open_key = lookup.clone();
+                let caption = alt.clone();
                 col()
                     .w_full()
                     .gap(6.0)
-                    .child(el().w_full().h(height).pixels_fit(img.pixels(), SurfaceFit::Fit))
+                    .child(
+                        el()
+                            .w_full()
+                            .h(240.0)
+                            .pixels_fit(img.pixels(), SurfaceFit::Fit)
+                            .on_press(move |s: &mut AppState| {
+                                s.lightbox = Some((open_key.clone(), caption.clone()));
+                            }),
+                    )
                     .child(if alt.is_empty() {
                         el().h(0.0)
                     } else {
@@ -2147,16 +2565,22 @@ fn render_html_block(s: &AppState, k: &Kit, block: &crate::html::HtmlBlock, inde
             } else {
                 text(title.clone()).font(title_style()).color(k.c.text_strong).wrap()
             })
-            .child(text(body.clone()).font(body_style()).color(k.c.text_strong).wrap()),
+            .child(
+                Markdown::new(body.clone())
+                    .key(format!("html-c-{index}-{}", s.reader_font))
+                    .style(reader_md_style(s, k))
+                    .selectable(true)
+                    .build(k),
+            ),
     }
 }
 
-fn html_table_row(cells: &[String], k: &Kit, header: bool) -> El {
+fn html_table_row(s: &AppState, cells: &[String], k: &Kit, header: bool) -> El {
     let mut r = row().w_full().gap(8.0);
     for cell in cells {
         r = r.child(
             text(cell.clone())
-                .font(if header { meta_style() } else { body_style() })
+                .font(if header { meta_style() } else { reader_body_style(s) })
                 .color(k.c.text_strong)
                 .wrap()
                 .grow(1.0),
@@ -2258,7 +2682,7 @@ fn topic_detail(s: &AppState, k: &Kit) -> El {
                 .on_press(move |s: &mut AppState, tx: &mut Tx| open_article(s, &open_id, tx))
                 .child(text(item.date.clone()).font(meta_style()).color(k.c.text_muted))
                 .child(text(item.title.clone()).font(title_style()).color(k.c.text_strong).wrap())
-                .child(text(item.source.clone()).font(meta_style()).color(k.c.text_weak));
+                .child(text(crate::labels::source_label(&item.source)).font(meta_style()).color(k.c.text_weak));
             let body = if index == last {
                 card
             } else {
@@ -2448,6 +2872,7 @@ fn settings_view(s: &AppState, k: &Kit) -> El {
     let cache = col()
         .gap(10.0)
         .child(text(format!("图片缓存 {usage} / {cap}")).font(body_style()).color(k.c.text_weak))
+        .child(text(precache_status_line(s)).font(meta_style()).color(k.c.text_muted).wrap())
         .child(text("图片缓存上限（MB）").font(meta_style()).color(k.c.text_strong))
         .child(
             row()
@@ -2764,6 +3189,26 @@ fn remove_bookmark(s: &mut AppState, id: &str) {
         let _ = db.enqueue_todo(&crate::model::TodoOp::Remove { id: id.to_string() });
         s.todos = db.load_todos().unwrap_or_default();
     }
+}
+
+fn precache_status_line(s: &AppState) -> String {
+    if s.demo {
+        return "演示数据已包含摘要、正文配图和观点样例。".into();
+    }
+    if let Ok(db) = Db::open(&s.home) {
+        if let Ok(Some(status)) = db.meta("precache_status") {
+            if !status.is_empty() {
+                return status;
+            }
+        }
+        let people = db.meta("people_json").ok().flatten().is_some();
+        return if people {
+            "观点 people.json 已缓存在本地。全量预缓存会拉取未读摘要、加密分片和封面。".into()
+        } else {
+            "尚未缓存观点数据。同步或全量预缓存会拉取 /people.json、未读摘要、加密分片和封面。".into()
+        };
+    }
+    "预缓存状态未知。".into()
 }
 
 fn persist_progress(s: &mut AppState) {
@@ -3171,6 +3616,9 @@ fn load_iter2_library(s: &mut AppState) {
     }
     s.selected_id = s.items.first().map(|it| it.id.clone()).unwrap_or_default();
     load_fixture_images(s);
+    if let Ok(doc) = crate::people::parse_people(include_str!("../tests/fixtures/web/people.json")) {
+        s.people = doc;
+    }
 }
 
 fn load_web_sample_keep(s: &mut AppState, raw: &str) {
@@ -3233,6 +3681,36 @@ fn scene_iter2_reader_themes(s: &mut AppState) {
 fn scene_iter2_topics(s: &mut AppState) {
     load_iter2_library(s);
     s.page = Page::Topics;
+}
+
+fn scene_iter3_feed(s: &mut AppState) {
+    scene_iter2_feed(s);
+}
+
+fn scene_iter3_feed_dark(s: &mut AppState) {
+    scene_iter2_feed_dark(s);
+}
+
+fn scene_iter3_reader_full(s: &mut AppState) {
+    scene_iter2_reader_full(s);
+}
+
+fn scene_iter3_reader_toc(s: &mut AppState) {
+    scene_iter2_reader_toc(s);
+}
+
+fn scene_iter3_reader_large_font(s: &mut AppState) {
+    scene_iter2_reader_full(s);
+    s.reader_font = 3;
+}
+
+fn scene_iter3_people(s: &mut AppState) {
+    load_iter2_library(s);
+    s.page = Page::Opinions;
+}
+
+fn scene_iter3_topics(s: &mut AppState) {
+    scene_iter2_topics(s);
 }
 
 fn reader_step(s: &mut AppState, delta: i32) -> bool {
@@ -3488,6 +3966,13 @@ pub fn run() {
             ("iter2-reader-toc", scene_iter2_reader_toc),
             ("iter2-reader-themes", scene_iter2_reader_themes),
             ("iter2-topics", scene_iter2_topics),
+            ("iter3-feed", scene_iter3_feed),
+            ("iter3-feed-dark", scene_iter3_feed_dark),
+            ("iter3-reader-full", scene_iter3_reader_full),
+            ("iter3-reader-toc", scene_iter3_reader_toc),
+            ("iter3-reader-large-font", scene_iter3_reader_large_font),
+            ("iter3-people", scene_iter3_people),
+            ("iter3-topics", scene_iter3_topics),
         ],
         on_key: Some(on_key),
         families: (
