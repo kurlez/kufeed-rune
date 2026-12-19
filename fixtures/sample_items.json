@@ -1,0 +1,73 @@
+{
+  "items": [
+    {
+      "date": "2026-11-26",
+      "title": "HumanFish：给人类对局用的国际象棋评估条",
+      "author": "Patrick Collison",
+      "source": "collison",
+      "category": "动态",
+      "takeaway": "感恩节早上做的小项目，向国际象棋世界冠军赛致敬。结合棋钟、Elo、走法是否容易想到等因素，预测白胜、和棋、黑胜的概率；项目页自称比转播常用的 Stockfish 评估条更准，代码已开源。",
+      "url": "https://x.com/patrickc/status/2126035198571946229",
+      "wikiUrl": "https://docs.google.com/document/d/1lDdagJaMEb9k5REve7Buvld4zAgE767K/edit",
+      "id": "ab32ee925d",
+      "tags": [],
+      "image": "images/ab32ee925d.jpg",
+      "imageKind": "avatar",
+      "imageSource": "https://pbs.twimg.com/profile_images/825622525342199809/_iAaSUQf_200x200.jpg",
+      "poster": "posters/ab32ee925d.webp",
+      "type": "post",
+      "scope": "shared",
+      "access": "open",
+      "themes": [
+        "software",
+        "geo"
+      ]
+    },
+    {
+      "date": "2026-11-26",
+      "title": "爱荷华铅爆破：食品安全风险仍偏低",
+      "author": "爱荷华监测",
+      "source": "monitor",
+      "category": "监测",
+      "takeaway": "EPA 11 月 26 日更新：引爆以来所有实时空气监测仪持续报铅零检出；引爆前采了 1,591 份样本、引爆后又采了超过 1,000 份。爱荷华农业厅称不预期影响牲畜健康或食品安全。土壤、饲料和水的实验室结果最早 11 月 27 日公布。",
+      "url": "https://www.epa.gov/newsreleases/epa-provides-update-sampling-following-yesterdays-controlled-detonation-iowa-army",
+      "id": "a8b2f6f851",
+      "tags": [],
+      "image": "images/a8b2f6f851.jpg",
+      "imageKind": "cover",
+      "imageSource": "https://www.epa.gov/sites/all/themes/epa/img/epa-news-releases-og.jpg",
+      "poster": "posters/a8b2f6f851.webp",
+      "type": "article",
+      "scope": "personal",
+      "access": "open",
+      "restricted": true,
+      "themes": [
+        "security",
+        "health"
+      ]
+    },
+    {
+      "date": "2026-11-26",
+      "title": "马斯克：美国每个孩子将获得两股 SpaceX 股份",
+      "author": "每日 X 摘要",
+      "source": "x",
+      "category": "动态",
+      "takeaway": "一股来自公司、一股来自他个人。同日：Karpathy 让 Claude 用 31 个美国公开数据源生成文明风格地图；@jukan05 称马斯克向三星提出长期芯片采购协议（转述，未核实）；Duran Duran 原吉他手 Andy Taylor 去世，享年 65 岁。",
+      "url": "https://x.com/i/status/2125797463047258119",
+      "id": "8eda479beb",
+      "tags": [],
+      "image": "images/8eda479beb.jpg",
+      "imageKind": "avatar",
+      "imageSource": "https://pbs.twimg.com/profile_images/2122506092437504001/NSS4RHyZ_200x200.jpg",
+      "poster": "posters/8eda479beb.webp",
+      "type": "post",
+      "scope": "personal",
+      "access": "open",
+      "themes": [
+        "ai",
+        "chips",
+        "biz"
+      ]
+    }
+  ]
+}

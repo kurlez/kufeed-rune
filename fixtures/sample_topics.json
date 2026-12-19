@@ -1,0 +1,16 @@
+{
+  "topics": [
+    {
+      "id": "annas-archive-shutdown",
+      "title": "Anna's Archive 关停与社区保种",
+      "updated": "2026-12-18",
+      "narrative": "12 月 16 日，影子图书馆 Anna's Archive 发布「The end of Anna's Archive」公告，称疑因执法行动被锁出服务器、无法访问数据，志愿团队无恙，但项目很可能就此终结。\n\n12 月 17 日至 18 日，社区陆续出现声援与保种行动：创作者在博客发表「Long Live Anna's Archive」抨击反盗版封杀，并将其与 Anthropic 扫描实体书训练模型的 Project Panama 对比（为作者个人观点）；开源项目 Project-ELYX 推出 ATor（Torrent Swarm Triage）实时健康看板，基于 12 月 10 日种子目录标出失效与濒危种子、提供磁力链接与按可用磁盘空间挑选最濒危种子的生成器，号召志愿者持续做种保存数据。"
+    },
+    {
+      "id": "tom-huang-ai-opendesign-",
+      "title": "Tom Huang 开源 AI 影视工作台 OpenDesign TV",
+      "updated": "2026-12-18",
+      "narrative": "Tom Huang（@tuturetom）12 月 16 日宣布开源 OpenDesign TV，自称全栈 AI 影视工作台：Codex、Claude Code 等可直接操作画布做短剧、漫剧，含 22 种 Agent、接入 Seedance 等 631+ 模型、内建 Rust 版 Blender，Apache-2.0 协议；“成本降十倍”“百万播放”为作者自述。\n\n随后他以出海短剧为卖点继续推广：称全球短剧一年 200 亿美元、国内红果 12 月下架 15 万部、海外 ReelShort 与 DramaBox 一年各收 10 亿美元，并把 200+ 部海外爆款做成开源片场模板。这些数字均为作者自述，未经核实。\n\n12 月 17 日，他宣布 OpenTV 正式上线 OpenSkydive，称 24 小时内完成 83 次提交、7.7 万行代码，主打实时生成可对话的视频世界，定位为“全球首个开源实时影游工作台”（作者自述），继续支持 Codex/CC/DSH 等 22 种 Agent 并采用 Apache-2.0 协议。"
+    }
+  ]
+}
