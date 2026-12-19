@@ -2,9 +2,11 @@
 
 pub mod api;
 pub mod demo;
+pub mod html;
 pub mod keys;
 pub mod model;
 pub mod paths;
+pub mod reader;
 pub mod store;
 pub mod sync;
 pub mod ui;

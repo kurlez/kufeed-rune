@@ -1,6 +1,34 @@
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct CommentPick {
+    pub author: String,
+    pub name: String,
+    pub text: String,
+    pub zh: String,
+    pub likes: i64,
+    pub kind: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct FeaturedComments {
+    pub gist: String,
+    pub kind: String,
+    pub fetched_at: String,
+    pub picks: Vec<CommentPick>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReaderDoc {
+    pub html: String,
+    pub chars: i64,
+    pub mins: f64,
+    pub props: Value,
+    pub meta: Option<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub id: String,
     pub date: String,
@@ -23,6 +51,58 @@ pub struct Item {
     pub tags: Vec<String>,
     pub topic_ids: Vec<String>,
     pub raw: String,
+    pub read_tabs: Vec<String>,
+    pub rt: i64,
+    pub comments: Option<FeaturedComments>,
+    pub hn: String,
+    pub hn_points: i64,
+    pub hn_comments: i64,
+    pub new_part: String,
+    pub thumb: String,
+    pub raw_url: String,
+    pub weread: String,
+    pub mp: String,
+    pub play_id: String,
+}
+
+impl Default for Item {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            date: String::new(),
+            title: String::new(),
+            author: String::new(),
+            source: String::new(),
+            category: String::new(),
+            takeaway: String::new(),
+            url: String::new(),
+            wiki_url: String::new(),
+            image: String::new(),
+            image_kind: String::new(),
+            image_source: String::new(),
+            poster: String::new(),
+            kind: String::new(),
+            scope: String::new(),
+            access: String::new(),
+            restricted: false,
+            themes: Vec::new(),
+            tags: Vec::new(),
+            topic_ids: Vec::new(),
+            raw: "{}".into(),
+            read_tabs: Vec::new(),
+            rt: 0,
+            comments: None,
+            hn: String::new(),
+            hn_points: 0,
+            hn_comments: 0,
+            new_part: String::new(),
+            thumb: String::new(),
+            raw_url: String::new(),
+            weread: String::new(),
+            mp: String::new(),
+            play_id: String::new(),
+        }
+    }
 }
 
 impl Item {
@@ -42,13 +122,23 @@ impl Item {
     }
 
     pub fn media_path(&self) -> Option<&str> {
-        if !self.poster.is_empty() {
+        if !self.thumb.is_empty() {
+            Some(self.thumb.as_str())
+        } else if !self.poster.is_empty() {
             Some(self.poster.as_str())
         } else if !self.image.is_empty() {
             Some(self.image.as_str())
         } else {
             None
         }
+    }
+
+    pub fn has_reader(&self) -> bool {
+        !self.read_tabs.is_empty()
+    }
+
+    pub fn comment_count(&self) -> usize {
+        self.comments.as_ref().map(|c| c.picks.len()).unwrap_or(0)
     }
 }
 
@@ -227,6 +317,50 @@ pub fn parse_item(v: &Value) -> Option<Item> {
         tags: string_list(v, "tags"),
         topic_ids,
         raw: v.to_string(),
+        read_tabs: string_list(v, "read"),
+        rt: v.get("rt").and_then(Value::as_i64).unwrap_or(0),
+        comments: parse_comments(v.get("comments")),
+        hn: str_field(v, &["hn"]),
+        hn_points: v.get("hnPoints").and_then(Value::as_i64).unwrap_or(0),
+        hn_comments: v.get("hnComments").and_then(Value::as_i64).unwrap_or(0),
+        new_part: str_field(v, &["newPart", "new_part"]),
+        thumb: str_field(v, &["thumb"]),
+        raw_url: str_field(v, &["rawUrl", "raw_url"]),
+        weread: str_field(v, &["weread"]),
+        mp: str_field(v, &["mp"]),
+        play_id: v
+            .get("play")
+            .and_then(|p| p.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+fn parse_comments(v: Option<&Value>) -> Option<FeaturedComments> {
+    let v = v?;
+    if !v.is_object() {
+        return None;
+    }
+    let mut picks = Vec::new();
+    if let Some(Value::Array(a)) = v.get("picks") {
+        for p in a {
+            picks.push(CommentPick {
+                author: str_field(p, &["author", "name"]),
+                name: str_field(p, &["name", "author"]),
+                text: str_field(p, &["text"]),
+                zh: str_field(p, &["zh"]),
+                likes: p.get("likes").and_then(Value::as_i64).unwrap_or(0),
+                kind: str_field(p, &["kind"]),
+                url: str_field(p, &["url"]),
+            });
+        }
+    }
+    Some(FeaturedComments {
+        gist: str_field(v, &["gist"]),
+        kind: str_field(v, &["kind"]),
+        fetched_at: str_field(v, &["fetchedAt", "fetched_at"]),
+        picks,
     })
 }
 
@@ -252,7 +386,14 @@ fn id_list(v: &Value) -> Vec<String> {
 }
 
 pub fn parse_topic(v: &Value) -> Option<Topic> {
-    let id = str_field(v, &["id"]);
+    parse_topic_with_id(v, "")
+}
+
+pub fn parse_topic_with_id(v: &Value, fallback_id: &str) -> Option<Topic> {
+    let mut id = str_field(v, &["id"]);
+    if id.is_empty() {
+        id = fallback_id.to_string();
+    }
     if id.is_empty() {
         return None;
     }
@@ -276,8 +417,8 @@ fn parse_topics_value(v: &Value) -> Vec<Topic> {
     match v {
         Value::Array(a) => a.iter().filter_map(parse_topic).collect(),
         Value::Object(m) => m
-            .values()
-            .filter_map(parse_topic)
+            .iter()
+            .filter_map(|(k, v)| parse_topic_with_id(v, k))
             .collect(),
         _ => Vec::new(),
     }
@@ -356,7 +497,8 @@ pub fn parse_feed_value(v: &Value) -> Result<ParsedFeed, String> {
         Some(Value::Object(m)) => m.values().filter_map(parse_item).collect(),
         _ => Vec::new(),
     };
-    let topics = parse_topics_value(obj.get("topics").unwrap_or(&Value::Null));
+    let mut topics = parse_topics_value(obj.get("topics").unwrap_or(&Value::Null));
+    attach_topic_members(&mut topics, &items);
     let sources = parse_sources_value(obj.get("sources").unwrap_or(&Value::Null), &items);
     let updated = obj
         .get("updated")
@@ -407,75 +549,142 @@ fn content_text(v: &Value) -> Option<String> {
     }
 }
 
-fn alias_tab(key: &str) -> Option<&'static str> {
-    let k = key.trim();
-    let lower = k.to_lowercase();
-    if k.contains("摘要") || lower == "summary" || lower == "zh" || lower == "cn" || lower == "takeaway" {
-        Some("中文摘要")
-    } else if k.contains("原文") || k.contains("译文") || lower == "original" || lower == "translation" || lower == "src" || lower == "en" {
-        Some("原文·译文")
-    } else {
-        None
+pub fn tab_label(key: &str) -> &'static str {
+    match canon_tab(key).as_str() {
+        "sum" => "中文摘要",
+        "full" => "原文·译文",
+        "web" => "原网页",
+        _ => "正文",
     }
 }
 
-/// 把 `/api/fulltext?id=` 的 `{tab: content}` 或带别名的对象收成阅读页的两个页签。
+pub fn canon_tab(key: &str) -> String {
+    let k = key.trim();
+    let lower = k.to_lowercase();
+    if k == "sum" || k.contains("摘要") || lower == "summary" || lower == "zh" || lower == "cn" || lower == "takeaway" {
+        "sum".into()
+    } else if k == "full" || k.contains("原文") || k.contains("译文") || lower == "original" || lower == "translation" || lower == "src" || lower == "en" {
+        "full".into()
+    } else if k == "web" || k.contains("网页") {
+        "web".into()
+    } else {
+        k.to_string()
+    }
+}
+
+pub fn parse_reader_doc(v: &Value) -> Option<ReaderDoc> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Some(ReaderDoc {
+            html: s.clone(),
+            chars: s.chars().count() as i64,
+            mins: 0.0,
+            props: Value::Object(Default::default()),
+            meta: None,
+        }),
+        Value::Object(_) => {
+            let html = content_text(v)?;
+            if html.trim().is_empty() {
+                return None;
+            }
+            Some(ReaderDoc {
+                html,
+                chars: v.get("chars").and_then(Value::as_i64).unwrap_or(0),
+                mins: v.get("mins").and_then(Value::as_f64).unwrap_or(0.0),
+                props: v.get("props").cloned().unwrap_or(Value::Object(Default::default())),
+                meta: v.get("meta").cloned(),
+            })
+        }
+        _ => None,
+    }
+}
+
+pub fn doc_html(doc: &ReaderDoc) -> String {
+    doc.html.clone()
+}
+
+fn alias_tab(key: &str) -> Option<&'static str> {
+    match canon_tab(key).as_str() {
+        "sum" => Some("sum"),
+        "full" => Some("full"),
+        "web" => Some("web"),
+        _ => None,
+    }
+}
+
+/// Parse reader tabs from gated `{full, web}`, pub item `{sum, tabs}`, or legacy aliases.
 pub fn parse_tabs(text: &str) -> Result<Vec<(String, String)>, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     Ok(tabs_from_value(&v))
 }
 
 pub fn tabs_from_value(v: &Value) -> Vec<(String, String)> {
-    let mut summary = None;
-    let mut original = None;
-    let mut extra_original = Vec::new();
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut extra_full = Vec::new();
     if let Value::Object(m) = v {
-        // pub.json 风格：{ items: { id: { summary, ... } } } 不在这里展开。
-        let inner = if m.contains_key("items") && m.len() <= 4 {
-            v
-        } else {
-            v
-        };
-        if let Value::Object(m) = inner {
-            for (k, val) in m {
-                if k == "v" || k == "imgs" || k == "items" || k == "error" {
-                    continue;
-                }
-                let Some(text) = content_text(val) else { continue };
-                if text.trim().is_empty() {
-                    continue;
-                }
-                match alias_tab(k) {
-                    Some("中文摘要") => summary = Some(text),
-                    Some("原文·译文") => {
-                        if k.contains("原文") && !k.contains("译文") {
-                            extra_original.push(format!("## 原文\n\n{text}"));
-                        } else if k.contains("译文") && !k.contains("原文") {
-                            extra_original.push(format!("## 译文\n\n{text}"));
-                        } else {
-                            original = Some(text);
-                        }
-                    }
-                    _ => {
-                        if original.is_none() {
-                            original = Some(text);
-                        }
+        if looks_like_pub_object(m) {
+            return Vec::new();
+        }
+        for (k, val) in m {
+            if matches!(
+                k.as_str(),
+                "v" | "imgs" | "items" | "error" | "tabs" | "rt" | "g" | "webFail"
+            ) {
+                continue;
+            }
+            let Some(doc) = parse_reader_doc(val) else { continue };
+            match alias_tab(k) {
+                Some("sum") => upsert_tab(&mut found, "sum", doc.html),
+                Some("web") => upsert_tab(&mut found, "web", doc.html),
+                Some("full") => {
+                    if k.contains("原文") && !k.contains("译文") {
+                        extra_full.push(format!("## 原文\n\n{}", doc.html));
+                    } else if k.contains("译文") && !k.contains("原文") {
+                        extra_full.push(format!("## 译文\n\n{}", doc.html));
+                    } else {
+                        upsert_tab(&mut found, "full", doc.html);
                     }
                 }
+                _ => {}
             }
         }
     }
-    if original.is_none() && !extra_original.is_empty() {
-        original = Some(extra_original.join("\n\n"));
+    if !found.iter().any(|(k, _)| k == "full") && !extra_full.is_empty() {
+        found.push(("full".into(), extra_full.join("\n\n")));
     }
+    let order = ["sum", "full", "web"];
     let mut out = Vec::new();
-    if let Some(s) = summary {
-        out.push(("中文摘要".into(), s));
-    }
-    if let Some(s) = original {
-        out.push(("原文·译文".into(), s));
+    for key in order {
+        if let Some((_, body)) = found.iter().find(|(k, _)| k == key) {
+            out.push((key.to_string(), body.clone()));
+        }
     }
     out
+}
+
+fn looks_like_pub_object(m: &serde_json::Map<String, Value>) -> bool {
+    m.contains_key("items") && m.contains_key("imgs")
+}
+
+fn upsert_tab(found: &mut Vec<(String, String)>, key: &str, body: String) {
+    if let Some(slot) = found.iter_mut().find(|(k, _)| k == key) {
+        slot.1 = body;
+    } else {
+        found.push((key.to_string(), body));
+    }
+}
+
+pub fn attach_topic_members(topics: &mut [Topic], items: &[Item]) {
+    for topic in topics {
+        if !topic.items.is_empty() {
+            continue;
+        }
+        let mut members: Vec<&Item> = items
+            .iter()
+            .filter(|it| it.topic_ids.iter().any(|t| t == &topic.id))
+            .collect();
+        members.sort_by(|a, b| a.date.cmp(&b.date).then(a.id.cmp(&b.id)));
+        topic.items = members.into_iter().map(|it| it.id.clone()).collect();
+    }
 }
 
 pub fn parse_read_map(text: &str) -> Result<std::collections::HashMap<String, ReadRec>, String> {

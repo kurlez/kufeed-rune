@@ -1,0 +1,111 @@
+{
+ "description": "Hacker News 条目，带 comments.picks 评论精选（含 zh 译文）、hnPoints/hnComments、专题",
+ "feed_item (from /kz/items.json or /api/feed?f=items)": {
+  "hn": "https://news.ycombinator.com/item?id=50951237",
+  "hnPoints": 1163,
+  "hnComments": 311,
+  "id": "85f4bae9d7",
+  "date": "2026-12-18",
+  "title": "Long Live Anna's Archive",
+  "author": "murugappan.com · HN @illo",
+  "source": "hn",
+  "category": "Hacker News",
+  "takeaway": "声援被无限期关停的影子图书馆 Anna's Archive，批评反盗版封杀与对 AI 公司的轻罚形成对比（HN ▲1163 · 💬311）",
+  "url": "https://murugappan.com/long-live-annas-archive/",
+  "poster": "posters/85f4bae9d7.webp",
+  "type": "article",
+  "topic": "annas-archive-shutdown",
+  "newPart": "创作者发文声援 Anna's Archive，批评反盗版封杀公众获取知识却纵容 AI 公司扫描书籍（作者观点）。",
+  "added": "2026-12-18T18:50",
+  "comments": {
+   "gist": "评论区指出 WeLib 仍在线且包含 Anna's Archive 全部内容，并讨论通过志愿分流做种+独立索引应用重建去中心化检索。",
+   "fetchedAt": "2026-12-19T02:50:38.945160Z",
+   "kind": "hn",
+   "picks": [
+    {
+     "url": "https://news.ycombinator.com/item?id=50951953",
+     "author": "gavinray",
+     "name": "gavinray",
+     "text": "For those of you who don't already know, WeLib is still active. It contains all of Anna's Archive, plus their own collection: https://welib.gl/",
+     "zh": "给还不知道的人提个醒：WeLib 目前依然在线，里面包含 Anna's Archive 的全部内容外加他们自己的馆藏：https://welib.gl/",
+     "lang": "en",
+     "likes": null,
+     "kind": "comment",
+     "at": "2026-12-18T14:29:01Z"
+    },
+    {
+     "url": "https://news.ycombinator.com/item?id=50952952",
+     "author": "mft_",
+     "name": "mft_",
+     "text": "From what I've read: 1) Anna's Archive was taken down via losing server access 2) Torrents from AA are/were available 3) Knowing where to find a particular book within the torrents is currently very difficult / impossible So wouldn't one approach for all of those upset about the loss of AA be to: a) ensure that there's a healthy cohort of volunteers who will seed at least one of the torrents (and/or split the large torrents into a greater number of smaller files to facilitate this, if needed) b) create an index+app that supports searching and then downloads the correct file from within the correct torrent?",
+     "zh": "据我所知：1）Anna's Archive 是因为失去服务器权限而下线；2）种子依然可用；3）目前很难在海量种子里定位某一本特定书籍。那大家何不一起做两件事：a）组织足够多的志愿者每人至少为一个种子做种（必要时把大种子拆小）；b）做一个索引加客户端应用，支持搜索并自动从对应种子里下载指定文件？",
+     "lang": "en",
+     "likes": null,
+     "kind": "comment",
+     "at": "2026-12-18T15:47:16Z"
+    },
+    {
+     "url": "https://news.ycombinator.com/item?id=50956588",
+     "author": "mahdi7d1",
+     "name": "mahdi7d1",
+     "text": "I'm just somewhat relieved to have downloaded 50 or something books in the past week before its closure. I downloaded all of the books which interested me from the niche book thread: https://news.ycombinator.com/item?id=50865757",
+     "zh": "我有点庆幸关停前一周刚下载了大约 50 本书，把之前那个冷门好书讨论帖里感兴趣的都收齐了：https://news.ycombinator.com/item?id=50865757",
+     "lang": "en",
+     "likes": null,
+     "kind": "comment",
+     "at": "2026-12-18T20:01:51Z"
+    },
+    {
+     "url": "https://news.ycombinator.com/item?id=50952274",
+     "author": "tbwriting",
+     "name": "tbwriting",
+     "text": "There's a passage in Blood Meridian where the Judge finds an indigenous drawing on a rock, sketches it in his journal, and scratches out the original. Just something that came to mind.",
+     "zh": "《血色子午线》里有一段：法官在岩石上发现一幅原住民岩画，先临摹进自己的笔记本，然后把原画刮毁了。看到这事突然想起这一幕。",
+     "lang": "en",
+     "likes": null,
+     "kind": "comment",
+     "at": "2026-12-18T14:51:15Z"
+    }
+   ]
+  },
+  "read": [
+   "sum",
+   "web"
+  ],
+  "rt": 3
+ },
+ "pub_entry (from read/pub.json or /api/fulltext?f=pub -> items[id])": {
+  "g": 5,
+  "rt": 3,
+  "sum": {
+   "chars": 514,
+   "html": "<h1 id=\"h-long-live-annas-archive声援被关停的影子图书馆\">Long Live Anna's Archive：声援被关停的影子图书馆</h1>\n<dl class=\"mdmeta\"><div><dt>原标题</dt><dd>Long Live Anna's Archive</dd></div><div><dt>来源</dt><dd>murugappan.com · HN @illo</dd></div><div><dt>原文</dt><dd><a href=\"https://murugappan.com/long-live-annas-archive/\" target=\"_blank\" rel=\"noopener\" class=\"burl\" title=\"https://murugappan.com/long-live-annas-archive/\">murugappan.com/long-live-annas-archive</a></dd></div><div><dt>HN 讨论</dt><dd><a href=\"https://news.ycombinator.com/item?id=50951237\" target=\"_blank\" rel=\"noopener\" class=\"burl\" title=\"https://news.ycombinator.com/item?id=50951237\">news.ycombinator.com/item?id=50951237</a></dd></div></dl>\n<h2 id=\"h-中文摘要\">中文摘要</h2>\n<ul>\n<li>作者对 Anna's Archive 被无限期关停表示强烈不满，称该站是人类历史上最大的公共数字图书馆，自己连续三年将其放在书签首位。</li>\n<li>作者指出，此次关停源于反盗版行动导致运营者被锁出服务器；相比之下，Anthropic 在「Project Panama」中购买并裁切数百万本实体书书脊扫描以训练 Claude，却仅受到轻微惩罚（作者观点）。</li>\n<li>作者以自身作为作家、电影人、音乐人和艺术家的经历表示，创作者反感前沿 AI 实验室未经署名或付酬就用作品牟利，但通常并不介意普通读者或买不起书的人免费获取作品。</li>\n<li>作者认为全球超过一半人口仍把实体书视为奢侈品，而 Anna's Archive 曾极大丰富了自己和许多经济拮据读者的精神生活。</li>\n</ul>\n<p><em>完整英文原文见「原网页」标签。</em></p>\n",
+   "mins": 0.7409661835748792,
+   "props": {}
+  },
+  "tabs": [
+   "sum",
+   "web"
+  ]
+ },
+ "gated_entry (decrypted read/g<N>.bin [id], = /api/fulltext?id=<id> for members)": {
+  "web": {
+   "chars": 3692,
+   "html": "<p><em>17 Dec, 2026</em></p>\n<p>It's been a while since I wrote something here, but this recent development warrants a break from my break. I am fuming with anger, and I know I am not alone.</p>\n<p>Anna's Archive, the biggest public library in recorded human history gets <a href=\"https://www.reddit.com/r/Annas_Archive/comments/1ymik0o/the_end_of_annas_archive/\" target=\"_blank\" rel=\"noopener\">taken down</a> indefinitely. This website has been at the top of my bookmarks for at least 3 years now. And the takedown, we're told, is an anti-piracy measure which led to the creators being locked out of their servers.</p>\n<p>In contrast to this, Anthropic got away with a slap on the wrist for the outright evil project Panama in the lead up to its blockbuster, two trillion dollar IPO. If you aren't familiar with <a href=\"https://en.wikipedia.org/wiki/Project_Panama\" target=\"_blank\" rel=\"noopener\">Project Panama</a>, the AI giant purchased millions of rare books, scanned their pages to train Claude, leaving them with sliced spines, making the books completely unfit for reuse or archival.</p>\n<blockquote>\n<p><em>TL:DR</em> because this is just a long rant post. Fuck anti-piracy laws that care more about curbing public access than regulating AI companies committing worse crimes.</p>\n</blockquote>\n<p>In my lifetime, I have been a writer, a filmmaker, a musician, and an artist. I have a handful of friends from each of these disciplines. Every single one of us despise &quot;frontier AI labs&quot; training on <em>our</em> work for <em>their</em> profit. We don't get credit, royalty, or even the satisfaction of having impacted another human life. But as far as anti-piracy warriors are concerned, that's all well and good and fine, because AI-led piracy is for the greater good of the economy, whatever the hell that's supposed to mean.</p>\n<p>Ask any writer, musician, game developer or filmmaker you know. We really, really don't mind our work being pirated by our fellow humans. Sure, I'd love it if you can buy a physical copy of my book or game or song. I will get a fraction of a fraction of a dollar as a result of your contribution. After the labels, the publishers, the promoters, the distributors, and the streaming services all get a bite of the apple... I do get the unique privilege of using my bottom teeth to scrape the remains on the apple's core, after all.</p>\n<p>That said, as a consumer, if you can't or don't want to buy my work, that's fine. Here, have it for free. If you've ever emailed the author of a research paper or a journalist whose work was behind a paywall... you know what I'm talking about. The odds of getting the full text back in your inbox is nearly 100%, save for some rounding errors.</p>\n<p>Books are cheaper than a lot of luxuries in life, it's true. Just as true, though, is that there more than half the world's population finds books, too, to be a luxury. I am not going to splurge on a hardcover when I can't make rent for the month or buy milk for the week. I have been that person. The kind of person whose life was beyond enriched by Anna's Archive.</p>\n<p>Now don't get me wrong. I am a cardholding member of my city's local library, and I donate most books that I &quot;legitimately&quot; buy to the library or sell them half-price at the used book store I frequent. But I will not rest until every single person in the world has access to every single book that's been written. I know I am not alone on this.</p>\n<p>The movement behind Anna's Archive is bigger than the website. To quote the top comment on the Reddit thread, from the ashes shall a phoenix rise.</p>\n<p>Long live Anna's Archive!</p>\n<blockquote>\n<h3 id=\"h-aww-would-you-look-at-that\">Aww, would you look at that!</h3>\n<p>You made it to the end of this page. And for that, you deserve a cookie.</p>\n<p>A browser cookie!</p>\n<p>I joke, of course. I neither have the money nor inclination to advertise my work so blatantly. That said, if you enjoy my writing, please consider:</p>\n<p>a. <a href=\"https://murugappan.com/subscribe/\" target=\"_blank\" rel=\"noopener\"><strong>Joining my mailing list.</strong></a></p>\n<p>b. <a href=\"https://murugappan.com/coffee/\" target=\"_blank\" rel=\"noopener\">Buying me a coffee.</a><br />\nc. <a href=\"mailto:hello@murugappan.com\">Emailing me.</a><br />\nd. <a href=\"https://murugappan.com/get-in-touch/\" target=\"_blank\" rel=\"noopener\">Contacting me through other means.</a></p>\n</blockquote>\n<p><a href=\"https://murugappan.com/essays/?q=Personal%20Essays\" target=\"_blank\" rel=\"noopener\">#Personal Essays</a></p>\n",
+   "meta": {
+    "byline": "Murugappan.com",
+    "published": "2026-12-17T14:03:00+00:00",
+    "site": "Murugappan.com",
+    "title": "Long Live Anna's Archive"
+   },
+   "mins": 3.0478260869565217,
+   "props": {}
+  }
+ },
+ "image_index_subset (pub.imgs[k] = [packShard, offset, length, width, height, mime])": {},
+ "topic_meta (topics[topicId])": {
+  "title": "Anna's Archive 关停与社区保种",
+  "updated": "2026-12-18",
+  "narrative": "12 月 16 日，影子图书馆 Anna's Archive 发布「The end of Anna's Archive」公告，称疑因执法行动被锁出服务器、无法访问数据，志愿团队无恙，但项目很可能就此终结。\n\n12 月 17 日至 18 日，社区陆续出现声援与保种行动：创作者在博客发表「Long Live Anna's Archive」抨击反盗版封杀，并将其与 Anthropic 扫描实体书训练模型的 Project Panama 对比（为作者个人观点）；开源项目 Project-ELYX 推出 ATor（Torrent Swarm Triage）实时健康看板，基于 12 月 10 日种子目录标出失效与濒危种子、提供磁力链接与按可用磁盘空间挑选最濒危种子的生成器，号召志愿者持续做种保存数据。"
+ }
+}

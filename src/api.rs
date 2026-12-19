@@ -370,6 +370,14 @@ pub(crate) mod mock {
                 body: body.as_bytes().to_vec(),
             }
         }
+
+        pub fn bytes(status: u16, content_type: &str, body: Vec<u8>) -> Self {
+            Self {
+                status,
+                headers: vec![("content-type".into(), content_type.into())],
+                body,
+            }
+        }
     }
 
     pub struct MockServer {

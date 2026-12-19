@@ -35,6 +35,7 @@ pub fn items() -> Vec<Item> {
             tags: vec![],
             topic_ids: vec![],
             raw: "{}".into(),
+            ..Item::default()
         });
     }
     items

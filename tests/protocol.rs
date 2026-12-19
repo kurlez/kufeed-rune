@@ -38,11 +38,34 @@ fn sample_topics_keep_narrative_and_optional_links() {
 #[test]
 fn fulltext_aliases_become_two_reader_tabs() {
     let tabs = parse_tabs(r#"{"摘要":"中文要点","原文":"Original","译文":"译文"}"#).unwrap();
-    assert_eq!(tabs[0].0, "中文摘要");
+    assert_eq!(tabs[0].0, "sum");
     assert!(tabs[0].1.contains("中文要点"));
-    assert_eq!(tabs[1].0, "原文·译文");
+    assert_eq!(tabs[1].0, "full");
     assert!(tabs[1].1.contains("Original"));
     assert!(tabs[1].1.contains("译文"));
+}
+
+#[test]
+fn real_sum_full_web_tabs_are_kept_apart() {
+    let tabs = parse_tabs(
+        r#"{"sum":{"html":"<p>摘要正文</p>","chars":4,"mins":1.0,"props":{}},"full":{"html":"<p>原文译文</p>","chars":4,"mins":1.0,"props":{}},"web":{"html":"<p>原网页正文</p>","chars":5,"mins":1.0,"props":{},"meta":{"site":"X"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(tabs.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), vec!["sum", "full", "web"]);
+    assert!(tabs[0].1.contains("摘要正文"));
+    assert!(tabs[1].1.contains("原文译文"));
+    assert!(tabs[2].1.contains("原网页正文"));
+}
+
+#[test]
+fn map_keyed_topics_use_object_keys_as_ids() {
+    let topics = parse_topics_doc(
+        r#"{"topics":{"annas-archive-shutdown":{"title":"Anna","updated":"2026-12-18","narrative":"正文"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(topics.len(), 1);
+    assert_eq!(topics[0].id, "annas-archive-shutdown");
+    assert_eq!(topics[0].title, "Anna");
 }
 
 #[test]

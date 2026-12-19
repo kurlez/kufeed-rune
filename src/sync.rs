@@ -136,6 +136,8 @@ pub fn sync_all(
         };
     }
     let _ = pull_search(client, db);
+    let _ = db.set_meta("role", &account.role);
+    let _ = pull_pub(client, db, &account.role);
     let flushed = flush_outbox(client, db).unwrap_or(0);
     let _ = pull_state(client, db);
     if do_precache {
@@ -367,38 +369,261 @@ fn flush_todos(client: &mut Client, db: &Db, rows: &[OutboxRow]) -> Result<usize
     Ok(seqs.len())
 }
 
-pub fn fetch_article(client: &mut Client, db: &Db, id: &str, image_max: u64) -> Result<(), String> {
-    let path = format!("/api/fulltext?id={id}");
-    let resp = client.call("GET", &path, None).map_err(|e| e.to_string())?;
-    let mut tabs = if resp.status < 400 {
-        parse_tabs(&resp.body).unwrap_or_default()
+fn is_admin(role: &str) -> bool {
+    role.eq_ignore_ascii_case("admin")
+}
+
+fn reader_cache_dir(db: &Db) -> std::path::PathBuf {
+    db.home.join("reader-cache")
+}
+
+fn cache_write(db: &Db, name: &str, bytes: &[u8]) {
+    let dir = reader_cache_dir(db);
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join(name), bytes);
+}
+
+fn cache_read(db: &Db, name: &str) -> Option<Vec<u8>> {
+    std::fs::read(reader_cache_dir(db).join(name)).ok()
+}
+
+pub fn pull_pub(client: &mut Client, db: &Db, role: &str) -> Result<crate::reader::PubIndex, String> {
+    let paths: &[&str] = if is_admin(role) {
+        &["/read/pub.json", "/api/fulltext?f=pub"]
     } else {
-        Vec::new()
+        &["/api/fulltext?f=pub", "/read/pub.json"]
     };
-    if tabs.is_empty() {
-        if let Ok(pub_resp) = client.call("GET", "/api/fulltext?f=pub", None) {
-            if pub_resp.status < 400 {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&pub_resp.body) {
-                    if let Some(item) = v.get("items").and_then(|m| m.get(id)) {
-                        tabs = crate::model::tabs_from_value(item);
+    let mut last_err = "无法读取阅读目录".to_string();
+    for path in paths {
+        match client.call("GET", path, None) {
+            Ok(resp) if resp.status < 400 => {
+                if let Ok(index) = crate::reader::parse_pub(&resp.body) {
+                    cache_write(db, "pub.json", resp.body.as_bytes());
+                    for (k, img) in &index.imgs {
+                        let _ = db.put_image_index(k, img);
+                    }
+                    for (id, item) in &index.items {
+                        if let Some(sum) = &item.sum {
+                            let _ = db.put_document(id, "sum", &sum.html);
+                        }
+                        if let Some((reason, excerpt)) = &item.web_fail {
+                            let note = format!(
+                                "<p>没能提取出阅读模式（{reason}）</p><p>{}</p>",
+                                excerpt.replace('<', "&lt;")
+                            );
+                            let _ = db.put_document(id, "webFail", &note);
+                        }
+                    }
+                    return Ok(index);
+                }
+                last_err = "阅读目录格式无效".into();
+            }
+            Ok(resp) => last_err = format!("阅读目录返回 {}", resp.status),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    if let Some(bytes) = cache_read(db, "pub.json") {
+        if let Ok(text) = String::from_utf8(bytes) {
+            return crate::reader::parse_pub(&text);
+        }
+    }
+    Err(last_err)
+}
+
+fn reader_key(client: &mut Client, db: &Db) -> Result<String, String> {
+    if let Ok(Some(cached)) = db.meta("reader_key") {
+        if !cached.is_empty() {
+            return Ok(cached);
+        }
+    }
+    let resp = client
+        .call("GET", "/api/auth?op=readerkey", None)
+        .map_err(|e| e.to_string())?;
+    if resp.status >= 400 {
+        return Err(format!("无法读取阅读密钥（{}）", resp.status));
+    }
+    let key = crate::reader::parse_readerkey(&resp.body).ok_or_else(|| "阅读密钥为空".to_string())?;
+    let _ = db.set_meta("reader_key", &key);
+    Ok(key)
+}
+
+fn load_gated_shard(
+    client: &mut Client,
+    db: &Db,
+    shard: i64,
+    key: &str,
+) -> Result<serde_json::Value, String> {
+    let plain_name = format!("g{shard}.json");
+    if let Some(bytes) = cache_read(db, &plain_name) {
+        if let Ok(v) = serde_json::from_slice(&bytes) {
+            return Ok(v);
+        }
+    }
+    let path = format!("/read/g{shard}.bin");
+    let resp = client.call("GET", &path, None).map_err(|e| e.to_string())?;
+    if resp.status >= 400 {
+        return Err(format!("无法下载全文分片（{}）", resp.status));
+    }
+    cache_write(db, &format!("g{shard}.bin"), &resp.bytes);
+    let plain = crate::reader::decrypt_shard(&resp.bytes, key)?;
+    cache_write(db, &plain_name, &plain);
+    serde_json::from_slice(&plain).map_err(|e| e.to_string())
+}
+
+fn store_tabs(db: &Db, id: &str, tabs: &[(String, String)]) -> Result<(), String> {
+    for (tab, body) in tabs {
+        db.put_document(id, tab, body).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn fetch_article(client: &mut Client, db: &Db, id: &str, image_max: u64) -> Result<(), String> {
+    let role = db.meta("role").ok().flatten().unwrap_or_default();
+    let pub_index = pull_pub(client, db, &role).ok();
+    if let Some(index) = &pub_index {
+        if let Some(item) = index.items.get(id) {
+            if let Some(sum) = &item.sum {
+                db.put_document(id, "sum", &sum.html).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    if is_admin(&role) {
+        if let Some(index) = &pub_index {
+            if let Some(item) = index.items.get(id) {
+                if let Some(shard) = item.g {
+                    let key = reader_key(client, db)?;
+                    let gated = load_gated_shard(client, db, shard, &key)?;
+                    let (full, web) = crate::reader::gated_docs(&gated, id);
+                    if let Some(doc) = full {
+                        db.put_document(id, "full", &doc.html).map_err(|e| e.to_string())?;
+                    }
+                    if let Some(doc) = web {
+                        db.put_document(id, "web", &doc.html).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+    } else {
+        let path = format!("/api/fulltext?id={id}");
+        if let Ok(resp) = client.call("GET", &path, None) {
+            if resp.status < 400 {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp.body) {
+                    if crate::reader::looks_like_pub(&v) {
+                        if let Ok(index) = crate::reader::parse_pub_value(&v) {
+                            if let Some(item) = index.items.get(id) {
+                                if let Some(sum) = &item.sum {
+                                    let _ = db.put_document(id, "sum", &sum.html);
+                                }
+                            }
+                        }
+                    } else {
+                        let tabs = parse_tabs(&resp.body).unwrap_or_default();
+                        store_tabs(db, id, &tabs)?;
                     }
                 }
             }
         }
     }
-    if tabs.is_empty() {
-        if let Ok(items) = db.load_items() {
-            if let Some(item) = items.into_iter().find(|it| it.id == id) {
-                if !item.takeaway.is_empty() {
-                    tabs.push(("中文摘要".into(), item.takeaway.clone()));
-                }
+
+    // Legacy mock / older servers still return Chinese aliases from /api/fulltext?id=.
+    if db
+        .load_documents()
+        .ok()
+        .map(|docs| {
+            !docs.contains_key(&(id.to_string(), "sum".into()))
+                && !docs.contains_key(&(id.to_string(), "full".into()))
+                && !docs.contains_key(&(id.to_string(), "web".into()))
+        })
+        .unwrap_or(true)
+    {
+        let path = format!("/api/fulltext?id={id}");
+        if let Ok(resp) = client.call("GET", &path, None) {
+            if resp.status < 400 {
+                let tabs = parse_tabs(&resp.body).unwrap_or_default();
+                store_tabs(db, id, &tabs)?;
             }
         }
     }
-    for (tab, body) in &tabs {
-        db.put_document(id, tab, body).map_err(|e| e.to_string())?;
-        cache_markdown_images(client, db, id, body, image_max);
+
+    if let Ok(docs) = db.load_documents() {
+        for tab in ["sum", "full", "web"] {
+            if let Some(body) = docs.get(&(id.to_string(), tab.into())) {
+                cache_reader_images(client, db, id, body, image_max, pub_index.as_ref(), &role);
+                cache_markdown_images(client, db, id, body, image_max);
+            }
+        }
     }
+    Ok(())
+}
+
+fn cache_reader_images(
+    client: &mut Client,
+    db: &Db,
+    id: &str,
+    body: &str,
+    image_max: u64,
+    pub_index: Option<&crate::reader::PubIndex>,
+    role: &str,
+) {
+    let doc = crate::html::parse_html(body);
+    for key in doc.image_keys() {
+        let cache_url = format!("img:{key}");
+        if db.touch_image(&crate::paths::fnv_key(&cache_url)).ok().flatten().is_some() {
+            continue;
+        }
+        if is_admin(role) {
+            if let Some(index) = pub_index {
+                if let Some(img) = index.imgs.get(&key).cloned().or_else(|| db.image_index(&key).ok().flatten()) {
+                    if let Ok(bytes) = load_admin_image(client, db, &img) {
+                        let _ = db.put_image(&cache_url, &bytes, image_max);
+                        continue;
+                    }
+                }
+            }
+        }
+        let path = format!("/api/fulltext?img={key}&id={id}");
+        let _ = fetch_image_as(client, db, &path, &cache_url, image_max);
+        if !key.starts_with("http") {
+            let _ = fetch_image(client, db, &key, image_max);
+        }
+    }
+}
+
+fn load_admin_image(client: &mut Client, db: &Db, img: &crate::reader::ImgRef) -> Result<Vec<u8>, String> {
+    let name = format!("i{}.bin", img.shard);
+    let shard = if let Some(bytes) = cache_read(db, &name) {
+        bytes
+    } else {
+        let path = format!("/read/i{}.bin", img.shard);
+        let resp = client.call("GET", &path, None).map_err(|e| e.to_string())?;
+        if resp.status >= 400 {
+            return Err("无法下载图片分片".into());
+        }
+        cache_write(db, &name, &resp.bytes);
+        resp.bytes
+    };
+    Ok(crate::reader::slice_image(&shard, img)?.to_vec())
+}
+
+fn fetch_image_as(
+    client: &mut Client,
+    db: &Db,
+    path_or_url: &str,
+    cache_url: &str,
+    image_max: u64,
+) -> Result<(), String> {
+    let key = crate::paths::fnv_key(cache_url);
+    if db.touch_image(&key).ok().flatten().is_some() {
+        return Ok(());
+    }
+    let url = absolute_url(&client.base, path_or_url);
+    let resp = client.call("GET", &url, None).map_err(|e| e.to_string())?;
+    if resp.status >= 400 || !looks_like_image(&resp.bytes, &resp.content_type) {
+        return Err("不是图片".into());
+    }
+    db.put_image(cache_url, &resp.bytes, image_max)
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -642,14 +867,72 @@ mod tests {
         assert_eq!(read["a8b2f6f851"].at, 800);
         assert!(db.outbox().unwrap().iter().all(|r| r.kind != "read" && r.kind != "todo" && r.kind != "progress"));
         let docs = db.load_documents().unwrap();
-        assert!(docs.get(&("ab32ee925d".into(), "中文摘要".into())).unwrap().contains("离线摘要"));
-        assert!(docs.get(&("ab32ee925d".into(), "原文·译文".into())).unwrap().contains("译文段落"));
+        assert!(docs.get(&("ab32ee925d".into(), "sum".into())).unwrap().contains("离线摘要"));
+        assert!(docs.get(&("ab32ee925d".into(), "full".into())).unwrap().contains("译文段落"));
         let hits = db.search_ids("国际象棋").unwrap();
         assert!(hits.iter().any(|id| id == "ab32ee925d"));
         let posted = seen.lock().unwrap().clone();
         assert!(posted.iter().any(|l| l.starts_with("POST /api/read")), "{posted:?}");
         assert!(posted.iter().any(|l| l.starts_with("POST /api/todo")));
-        assert!(posted.iter().any(|l| l.starts_with("POST /api/progress")));
+        assert!(
+            posted.iter().all(|l| !l.starts_with("POST /api/progress")),
+            "article scroll must stay local: {posted:?}"
+        );
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn admin_pipeline_decrypts_gated_shard_into_full_and_web() {
+        let key = "admin-reader-key";
+        let gated = r#"{"e8facf02c1":{"full":{"html":"<h2>原文译文</h2><p>完整段落</p>","chars":8,"mins":1,"props":{}},"web":{"html":"<p>原网页段落</p>","chars":5,"mins":1,"props":{}}}}"#;
+        let packed = crate::reader::encrypt_shard(gated.as_bytes(), key, [3u8; 12]).unwrap();
+        let pub_json = r#"{"v":1,"imgs":{},"items":{"e8facf02c1":{"tabs":["sum","full","web"],"g":1,"rt":27,"sum":{"html":"<h2>核心观点</h2><p>摘要段落</p>","chars":8,"mins":1,"props":{}}}}}"#;
+        let server = spawn(move |req| {
+            if req.path.starts_with("/api/auth?op=readerkey") {
+                return HttpResp::json(200, &format!(r#"{{"key":"{key}"}}"#));
+            }
+            if req.path.starts_with("/read/pub.json") {
+                return HttpResp::json(200, pub_json);
+            }
+            if req.path.starts_with("/read/g1.bin") {
+                return HttpResp::bytes(200, "application/octet-stream", packed.clone());
+            }
+            HttpResp::json(404, r#"{"error":"not found"}"#)
+        });
+        let home = tmp();
+        let db = Db::open(&home).unwrap();
+        db.set_meta("role", "admin").unwrap();
+        let mut client = Client::new(server.url.clone(), CookieJar::default()).unwrap();
+        fetch_article(&mut client, &db, "e8facf02c1", 10_000_000).unwrap();
+        let docs = db.load_documents().unwrap();
+        assert!(docs[&("e8facf02c1".into(), "sum".into())].contains("摘要段落"));
+        assert!(docs[&("e8facf02c1".into(), "full".into())].contains("完整段落"));
+        assert!(docs[&("e8facf02c1".into(), "web".into())].contains("原网页段落"));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn member_pipeline_keeps_pub_sum_and_fulltext_web() {
+        let server = spawn(|req| {
+            if req.path.starts_with("/api/fulltext?f=pub") {
+                return HttpResp::json(
+                    200,
+                    r#"{"v":1,"imgs":{},"items":{"85f4bae9d7":{"tabs":["sum","web"],"g":2,"sum":{"html":"<p>会员摘要</p>","chars":4,"mins":1,"props":{}}}}}"#,
+                );
+            }
+            if req.path.starts_with("/api/fulltext?id=85f4bae9d7") {
+                return HttpResp::json(200, r#"{"web":{"html":"<p>会员原网页</p>","chars":5,"mins":1,"props":{}}}"#);
+            }
+            HttpResp::json(404, r#"{"error":"not found"}"#)
+        });
+        let home = tmp();
+        let db = Db::open(&home).unwrap();
+        db.set_meta("role", "member").unwrap();
+        let mut client = Client::new(server.url.clone(), CookieJar::default()).unwrap();
+        fetch_article(&mut client, &db, "85f4bae9d7", 10_000_000).unwrap();
+        let docs = db.load_documents().unwrap();
+        assert!(docs[&("85f4bae9d7".into(), "sum".into())].contains("会员摘要"));
+        assert!(docs[&("85f4bae9d7".into(), "web".into())].contains("会员原网页"));
         let _ = std::fs::remove_dir_all(home);
     }
 }

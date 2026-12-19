@@ -147,6 +147,27 @@ impl Db {
             self.conn.execute_batch(SCHEMA)?;
             self.conn.pragma_update(None, "user_version", 1i64)?;
         }
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS reader_pos (
+                item_id TEXT NOT NULL,
+                tab TEXT NOT NULL,
+                y REAL NOT NULL,
+                PRIMARY KEY (item_id, tab)
+            );
+            CREATE TABLE IF NOT EXISTS image_index (
+                k TEXT PRIMARY KEY,
+                shard INTEGER NOT NULL,
+                offset INTEGER NOT NULL,
+                length INTEGER NOT NULL,
+                width REAL NOT NULL,
+                height REAL NOT NULL,
+                mime TEXT NOT NULL
+            );",
+        )?;
+        // Article scroll pixels must never be posted as video progress.
+        self.conn
+            .execute("DELETE FROM outbox WHERE kind='progress'", [])?;
+        self.conn.pragma_update(None, "user_version", 2i64)?;
         Ok(())
     }
 
@@ -231,6 +252,12 @@ impl Db {
              FROM items ORDER BY date DESC, id DESC",
         )?;
         let rows = stmt.query_map([], |r| {
+            let raw: String = r.get(20)?;
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(item) = crate::model::parse_item(&v) {
+                    return Ok(item);
+                }
+            }
             let themes: String = r.get(17)?;
             let tags: String = r.get(18)?;
             let topic_ids: String = r.get(19)?;
@@ -255,7 +282,8 @@ impl Db {
                 themes: serde_json::from_str(&themes).unwrap_or_default(),
                 tags: serde_json::from_str(&tags).unwrap_or_default(),
                 topic_ids: serde_json::from_str(&topic_ids).unwrap_or_default(),
-                raw: r.get(20)?,
+                raw,
+                ..Item::default()
             })
         })?;
         let mut out = Vec::new();
@@ -364,6 +392,7 @@ impl Db {
         let mut out = HashMap::new();
         for row in rows {
             let (id, tab, body) = row?;
+            let tab = crate::model::canon_tab(&tab);
             out.insert((id, tab), body);
         }
         Ok(out)
@@ -436,14 +465,68 @@ impl Db {
              ON CONFLICT(id) DO UPDATE SET t=excluded.t, d=excluded.d, updated_at=excluded.updated_at, dirty=1",
             params![id, t, d, now_ms()],
         )?;
-        let payload = serde_json::json!({"vid": id, "t": t, "d": d}).to_string();
-        tx.execute("DELETE FROM outbox WHERE kind='progress' AND entity=?1", [id])?;
-        tx.execute(
-            "INSERT INTO outbox(kind, entity, payload, created_at) VALUES('progress', ?1, ?2, ?3)",
-            params![id, payload, now_ms()],
-        )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn set_reader_pos(&self, item_id: &str, tab: &str, y: f32) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO reader_pos(item_id, tab, y) VALUES(?1,?2,?3)
+             ON CONFLICT(item_id, tab) DO UPDATE SET y=excluded.y",
+            params![item_id, tab, y as f64],
+        )?;
+        Ok(())
+    }
+
+    pub fn reader_pos(&self, item_id: &str, tab: &str) -> Result<Option<f32>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT y FROM reader_pos WHERE item_id=?1 AND tab=?2",
+                params![item_id, tab],
+                |r| r.get::<_, f64>(0),
+            )
+            .optional()?
+            .map(|y| y as f32))
+    }
+
+    pub fn put_image_index(&self, key: &str, img: &crate::reader::ImgRef) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO image_index(k, shard, offset, length, width, height, mime)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(k) DO UPDATE SET shard=excluded.shard, offset=excluded.offset, length=excluded.length,
+               width=excluded.width, height=excluded.height, mime=excluded.mime",
+            params![
+                key,
+                img.shard,
+                img.offset as i64,
+                img.length as i64,
+                img.width as f64,
+                img.height as f64,
+                img.mime
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn image_index(&self, key: &str) -> Result<Option<crate::reader::ImgRef>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT shard, offset, length, width, height, mime FROM image_index WHERE k=?1",
+                [key],
+                |r| {
+                    Ok(crate::reader::ImgRef {
+                        shard: r.get(0)?,
+                        offset: r.get::<_, i64>(1)? as usize,
+                        length: r.get::<_, i64>(2)? as usize,
+                        width: r.get::<_, f64>(3)? as f32,
+                        height: r.get::<_, f64>(4)? as f32,
+                        mime: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     pub fn load_progress(&self) -> Result<HashMap<String, ProgressRec>, StoreError> {
@@ -759,11 +842,11 @@ mod tests {
     fn schema_roundtrip_and_chinese_search() {
         let home = tmp();
         let db = Db::open(&home).unwrap();
-        assert_eq!(db.user_version().unwrap(), 1);
+        assert_eq!(db.user_version().unwrap(), 2);
         let feed = parse_feed(include_str!("../fixtures/sample_items.json")).unwrap();
         db.replace_feed(&feed).unwrap();
         let again = Db::open(&home).unwrap();
-        assert_eq!(again.user_version().unwrap(), 1);
+        assert_eq!(again.user_version().unwrap(), 2);
         let items = again.load_items().unwrap();
         assert_eq!(items.len(), 3);
         assert_eq!(items.iter().find(|i| i.id == "a8b2f6f851").unwrap().restricted, true);
