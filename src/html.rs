@@ -398,6 +398,220 @@ pub fn strip_duplicate_title(doc: &mut HtmlDoc, title: &str) {
     }
 }
 
+pub fn toc_entries(doc: &HtmlDoc) -> Vec<(u8, String, String)> {
+    doc.blocks
+        .iter()
+        .filter_map(|b| match b {
+            HtmlBlock::Heading { level, id, text } if *level <= 3 && !text.is_empty() => {
+                Some((*level, id.clone(), text.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn html_to_markdown(html: &str) -> String {
+    let doc = parse_html(html);
+    let mut out = String::new();
+    // Re-parse so inline markup can be recovered from the original HTML.
+    let wrapped = format!("<div id=\"df-root\">{html}</div>");
+    let parsed = Html::parse_fragment(&wrapped);
+    if let Some(root) = parsed
+        .select(&scraper::Selector::parse("#df-root").unwrap())
+        .next()
+    {
+        emit_markdown_children(root, &mut out);
+    }
+    if out.trim().is_empty() {
+        doc.visible_text()
+    } else {
+        out
+    }
+}
+
+fn emit_markdown_children(el: ElementRef<'_>, out: &mut String) {
+    for child in el.children() {
+        match child.value() {
+            Node::Text(t) => {
+                let text = t.trim();
+                if !text.is_empty() {
+                    out.push_str(&escape_md(text));
+                    out.push_str("\n\n");
+                }
+            }
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    emit_markdown_element(child_el, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn emit_markdown_element(el: ElementRef<'_>, out: &mut String) {
+    let name = el.value().name();
+    match name {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            let n = name.as_bytes()[1] - b'0';
+            out.push_str(&"#".repeat(n as usize));
+            out.push(' ');
+            out.push_str(&inline_markdown(el));
+            out.push_str("\n\n");
+        }
+        "p" => {
+            let imgs = images_in(el);
+            let text = inline_markdown(el);
+            if !text.trim().is_empty() {
+                out.push_str(text.trim());
+                out.push_str("\n\n");
+            }
+            for img in imgs {
+                if let HtmlBlock::Image { key, src, alt } = img {
+                    let target = if !key.is_empty() {
+                        format!("img:{key}")
+                    } else {
+                        src
+                    };
+                    out.push_str(&format!("![{alt}]({target})\n\n"));
+                }
+            }
+        }
+        "ul" | "ol" => {
+            let ordered = name == "ol";
+            let mut i = 1;
+            for child in el.children() {
+                if let Some(li) = ElementRef::wrap(child) {
+                    if li.value().name() == "li" {
+                        if ordered {
+                            out.push_str(&format!("{i}. "));
+                            i += 1;
+                        } else {
+                            out.push_str("- ");
+                        }
+                        out.push_str(inline_markdown(li).trim());
+                        out.push('\n');
+                    }
+                }
+            }
+            out.push('\n');
+        }
+        "blockquote" => {
+            for line in inline_markdown(el).lines() {
+                out.push_str("> ");
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        "pre" => {
+            out.push_str("```\n");
+            out.push_str(&el.text().collect::<String>());
+            out.push_str("\n```\n\n");
+        }
+        "table" => {
+            let (headers, rows) = parse_table(el);
+            if !headers.is_empty() {
+                out.push_str("| ");
+                out.push_str(&headers.join(" | "));
+                out.push_str(" |\n| ");
+                out.push_str(&headers.iter().map(|_| "---").collect::<Vec<_>>().join(" | "));
+                out.push_str(" |\n");
+            }
+            for row in rows {
+                out.push_str("| ");
+                out.push_str(&row.join(" | "));
+                out.push_str(" |\n");
+            }
+            out.push('\n');
+        }
+        "dl" => {
+            for (k, v) in parse_meta(el) {
+                out.push_str(&format!("**{k}** {v}\n\n"));
+            }
+        }
+        "hr" => out.push_str("---\n\n"),
+        "img" => {
+            if let Some(HtmlBlock::Image { key, src, alt }) = image_from(el) {
+                let target = if !key.is_empty() {
+                    format!("img:{key}")
+                } else {
+                    src
+                };
+                out.push_str(&format!("![{alt}]({target})\n\n"));
+            }
+        }
+        "br" => out.push('\n'),
+        "div" | "section" | "article" | "figure" | "body" | "html" => emit_markdown_children(el, out),
+        _ => {
+            let text = inline_markdown(el);
+            if !text.trim().is_empty() {
+                out.push_str(text.trim());
+                out.push_str("\n\n");
+            } else {
+                emit_markdown_children(el, out);
+            }
+        }
+    }
+}
+
+fn inline_markdown(el: ElementRef<'_>) -> String {
+    let mut out = String::new();
+    for child in el.children() {
+        match child.value() {
+            Node::Text(t) => out.push_str(&escape_md(t)),
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    let name = child_el.value().name();
+                    match name {
+                        "strong" | "b" => {
+                            out.push_str("**");
+                            out.push_str(inline_markdown(child_el).trim());
+                            out.push_str("**");
+                        }
+                        "em" | "i" => {
+                            out.push('*');
+                            out.push_str(inline_markdown(child_el).trim());
+                            out.push('*');
+                        }
+                        "code" => {
+                            out.push('`');
+                            out.push_str(&child_el.text().collect::<String>());
+                            out.push('`');
+                        }
+                        "a" => {
+                            let href = child_el
+                                .value()
+                                .attr("href")
+                                .or_else(|| child_el.value().attr("title"))
+                                .unwrap_or("");
+                            let label = inline_markdown(child_el);
+                            if href.is_empty() {
+                                out.push_str(&label);
+                            } else {
+                                out.push_str(&format!("[{}]({href})", label.trim()));
+                            }
+                        }
+                        "br" => out.push('\n'),
+                        "img" => {}
+                        "ul" | "ol" | "p" | "div" => {
+                            out.push(' ');
+                            out.push_str(inline_markdown(child_el).trim());
+                        }
+                        _ => out.push_str(&inline_markdown(child_el)),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn escape_md(text: &str) -> String {
+    text.replace('\\', "\\\\")
+}
+
 pub fn extract_plain_html_text(html: &str) -> String {
     let doc = Html::parse_fragment(html);
     collapse(&doc.root_element().text().collect::<String>())

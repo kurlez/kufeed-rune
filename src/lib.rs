@@ -4,6 +4,7 @@ pub mod api;
 pub mod demo;
 pub mod html;
 pub mod keys;
+pub mod labels;
 pub mod model;
 pub mod paths;
 pub mod reader;

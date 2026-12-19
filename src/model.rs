@@ -121,6 +121,10 @@ impl Item {
         .to_lowercase()
     }
 
+    pub fn search_blob_with_label(&self, source_label: &str) -> String {
+        format!("{} {}", self.search_blob(), source_label).to_lowercase()
+    }
+
     pub fn media_path(&self) -> Option<&str> {
         if !self.thumb.is_empty() {
             Some(self.thumb.as_str())

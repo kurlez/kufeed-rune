@@ -78,8 +78,8 @@ fn text_command(text: &str, shift: bool, in_reader: bool) -> Option<Command> {
         "v" | "V" => Some(Command::OpenOriginal),
         "m" | "M" => Some(Command::ToggleRead),
         "b" | "B" | "s" | "S" => Some(Command::ToggleBookmark),
-        "[" => Some(Command::TabSummary),
-        "]" => Some(Command::TabOriginal),
+        "[" => Some(Command::Prev),
+        "]" => Some(Command::Next),
         "/" => Some(Command::FocusSearch),
         "r" | "R" => Some(Command::Sync),
         "d" | "D" => Some(Command::ToggleTheme),
@@ -145,8 +145,8 @@ mod tests {
         assert_eq!(command_for(&text("m"), none, false, false), Some(Command::ToggleRead));
         assert_eq!(command_for(&text("b"), none, false, false), Some(Command::ToggleBookmark));
         assert_eq!(command_for(&text("s"), none, false, false), Some(Command::ToggleBookmark));
-        assert_eq!(command_for(&text("["), none, false, true), Some(Command::TabSummary));
-        assert_eq!(command_for(&text("]"), none, false, true), Some(Command::TabOriginal));
+        assert_eq!(command_for(&text("["), none, false, true), Some(Command::Prev));
+        assert_eq!(command_for(&text("]"), none, false, true), Some(Command::Next));
         assert_eq!(command_for(&Key::Tab, none, false, true), Some(Command::TabToggle));
         assert_eq!(command_for(&text("1"), none, false, false), Some(Command::View(1)));
         assert_eq!(command_for(&text("/"), none, false, false), Some(Command::FocusSearch));

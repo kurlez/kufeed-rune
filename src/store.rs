@@ -347,15 +347,30 @@ impl Db {
             }
             return Ok(out);
         }
-        let mut stmt = self.conn.prepare(
-            "SELECT id FROM items WHERE instr(search_text, ?1) > 0
-             UNION
-             SELECT item_id FROM documents WHERE instr(lower(body), ?1) > 0",
-        )?;
-        let rows = stmt.query_map([&q], |r| r.get::<_, String>(0))?;
+        let terms: Vec<String> = q.split_whitespace().map(|s| s.to_string()).collect();
+        let items = self.load_items()?;
+        let docs = self.load_documents()?;
+        let topics = self.load_topics()?;
         let mut ids = Vec::new();
-        for row in rows {
-            ids.push(row?);
+        for item in items {
+            let mut blob = item.search_blob_with_label(&crate::labels::source_label(&item.source));
+            blob.push(' ');
+            blob.push_str(&item.source.to_lowercase());
+            for topic in &topics {
+                if item.topic_ids.iter().any(|t| t == &topic.id) {
+                    blob.push(' ');
+                    blob.push_str(&topic.title.to_lowercase());
+                }
+            }
+            for ((id, _), body) in &docs {
+                if id == &item.id {
+                    blob.push(' ');
+                    blob.push_str(&body.to_lowercase());
+                }
+            }
+            if terms.iter().all(|term| blob.contains(term)) {
+                ids.push(item.id);
+            }
         }
         if ids.is_empty() {
             return Ok(ids);
