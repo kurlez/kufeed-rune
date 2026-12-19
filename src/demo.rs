@@ -67,7 +67,7 @@ pub fn read_map() -> std::collections::HashMap<String, ReadRec> {
 
 pub fn summary_markdown(item: &Item) -> String {
     format!(
-        "# {title}\n\n{takeaway}\n\n## 要点\n\n- 来源：{source}\n- 日期：{date}\n- 分类：{category}\n\n| 字段 | 内容 |\n| --- | --- |\n| 作者 | {author} |\n| 类型 | {kind} |\n\n行内公式 $E = mc^2$。展示公式：
+        "# {title}\n\n{takeaway}\n\n这篇摘要按阅读顺序整理公开信息，方便先看结论，再决定要不要打开原文。段落保持正常行距，列表、表格和公式都留在同一栏里。\n\n## 要点\n\n- 来源：{source}\n- 日期：{date}\n- 分类：{category}\n\n| 字段 | 内容 |\n| --- | --- |\n| 作者 | {author} |\n| 类型 | {kind} |\n\n行内公式 $E = mc^2$。展示公式：
 
 $$
 a^2 + b^2 = c^2
@@ -94,30 +94,91 @@ pub fn original_markdown(item: &Item) -> String {
     )
 }
 
-/// 一张不依赖解码器的暖色海报，供无头截图和缺图时使用。
+/// 演示封面。有成图时用编辑风海报，否则退回程序绘制。
+pub fn cover_png(id: &str) -> Option<&'static [u8]> {
+    Some(match id {
+        "ab32ee925d" => include_bytes!("../assets/covers/ab32ee925d.png"),
+        "a8b2f6f851" => include_bytes!("../assets/covers/a8b2f6f851.png"),
+        "8eda479beb" => include_bytes!("../assets/covers/8eda479beb.png"),
+        "c1demo0001" => include_bytes!("../assets/covers/c1demo0001.png"),
+        "c1demo0002" => include_bytes!("../assets/covers/c1demo0002.png"),
+        "c1demo0003" => include_bytes!("../assets/covers/c1demo0003.png"),
+        "c1demo0004" => include_bytes!("../assets/covers/c1demo0004.png"),
+        "c1demo0005" => include_bytes!("../assets/covers/c1demo0005.png"),
+        "c1demo0006" => include_bytes!("../assets/covers/c1demo0006.png"),
+        "reader" => include_bytes!("../assets/covers/reader.png"),
+        _ => return None,
+    })
+}
+
+/// 一张不依赖解码器的编辑风封面，供无头截图和缺图时使用。
 pub fn poster_rgba(seed: &str, w: u32, h: u32) -> Vec<u8> {
     let mut hash: u32 = 2166136261;
     for b in seed.as_bytes() {
         hash ^= u32::from(*b);
         hash = hash.wrapping_mul(16777619);
     }
-    let r0 = 168 + (hash % 40) as u8;
-    let g0 = 92 + ((hash >> 8) % 36) as u8;
-    let b0 = 64 + ((hash >> 16) % 28) as u8;
+    let palettes: [[u8; 9]; 6] = [
+        [196, 92, 58, 244, 214, 176, 92, 42, 36],
+        [46, 78, 92, 214, 176, 122, 232, 214, 186],
+        [58, 52, 78, 196, 122, 92, 236, 220, 196],
+        [122, 58, 52, 232, 196, 150, 64, 48, 42],
+        [52, 84, 68, 214, 186, 132, 236, 224, 196],
+        [72, 64, 52, 188, 132, 84, 240, 226, 204],
+    ];
+    let p = palettes[(hash as usize) % palettes.len()];
     let mut out = vec![0u8; (w * h * 4) as usize];
+    let cx = (w as f32) * (0.62 + ((hash >> 3) % 18) as f32 / 100.0);
+    let cy = (h as f32) * (0.38 + ((hash >> 7) % 16) as f32 / 100.0);
+    let radius = (w.min(h) as f32) * 0.42;
     for y in 0..h {
         for x in 0..w {
             let i = ((y * w + x) * 4) as usize;
             let t = y as f32 / h.max(1) as f32;
-            out[i] = (r0 as f32 * (1.0 - t * 0.35)) as u8;
-            out[i + 1] = (g0 as f32 * (1.0 - t * 0.25)) as u8;
-            out[i + 2] = (b0 as f32 * (1.0 - t * 0.15)) as u8;
-            out[i + 3] = 255;
-            if x < 6 {
-                out[i] = 122;
-                out[i + 1] = 46;
-                out[i + 2] = 36;
+            let mut r = p[0] as f32 * (1.0 - t) + p[3] as f32 * t;
+            let mut g = p[1] as f32 * (1.0 - t) + p[4] as f32 * t;
+            let mut b = p[2] as f32 * (1.0 - t) + p[5] as f32 * t;
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d < radius {
+                let k = 1.0 - d / radius;
+                r = r * (1.0 - 0.42 * k) + p[6] as f32 * 0.42 * k;
+                g = g * (1.0 - 0.42 * k) + p[7] as f32 * 0.42 * k;
+                b = b * (1.0 - 0.42 * k) + p[8] as f32 * 0.42 * k;
             }
+            let dx2 = x as f32 - w as f32 * 0.22;
+            let dy2 = y as f32 - h as f32 * 0.72;
+            let d2 = (dx2 * dx2 + dy2 * dy2).sqrt();
+            let r2 = (w.min(h) as f32) * 0.28;
+            if d2 < r2 {
+                let k = (1.0 - d2 / r2) * 0.28;
+                r = r * (1.0 - k) + p[3] as f32 * k;
+                g = g * (1.0 - k) + 40.0 * k;
+                b = b * (1.0 - k) + p[2] as f32 * k;
+            }
+            if x < 8 {
+                r = p[6] as f32;
+                g = p[7] as f32;
+                b = p[8] as f32;
+            }
+            let band = ((x as f32 / w.max(1) as f32) + (y as f32 / h.max(1) as f32) * 0.35
+                + (hash % 7) as f32 * 0.04)
+                .fract();
+            if band < 0.08 {
+                r = r * 0.82 + p[6] as f32 * 0.18;
+                g = g * 0.82 + p[7] as f32 * 0.18;
+                b = b * 0.82 + p[8] as f32 * 0.18;
+            }
+            if y + 10 > h {
+                r = p[6] as f32;
+                g = p[7] as f32;
+                b = p[8] as f32;
+            }
+            out[i] = r.clamp(0.0, 255.0) as u8;
+            out[i + 1] = g.clamp(0.0, 255.0) as u8;
+            out[i + 2] = b.clamp(0.0, 255.0) as u8;
+            out[i + 3] = 255;
         }
     }
     out

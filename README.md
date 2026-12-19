@@ -8,7 +8,8 @@
 
 - 用户名和口令登录。会话 cookie 存在应用数据目录，Unix 上权限为 `0600`，Windows 上用 `icacls` 收紧。
 - 启动时先显示本地 SQLite 缓存，不阻塞在网络上。页眉显示在线、离线或同步中。
-- 推荐列表可按未读、全部、书签、来源、分类筛选，并可搜索已缓存的标题、摘要和正文。
+- 推荐列表可按未读、全部、书签、来源、分类筛选，并可搜索已缓存的标题、摘要和正文。列表支持键盘选择，封面使用本地缓存图。
+- 快捷键：`J`/`K` 或方向键移动选择，`Enter`/`O` 打开，`Shift+O`/`V` 打开原文，`Esc`/`Backspace` 返回，`M` 切换已读，`B`/`S` 切换书签，`[`/`]` 或阅读页 `Tab` 切换摘要与原文，`1`–`4` 切换视图，`/` 或 `⌘K` 聚焦搜索，`R` 同步，`D` 切换外观，`?` 打开快捷键一览。输入框获得焦点时，单键快捷键不会触发。
 - 主题列表和主题详情：叙事正文，以及关联文章时间线。
 - 阅读页有「中文摘要」和「原文·译文」两个页签，用 rune-kit 渲染 Markdown（标题、列表、表格、公式、代码、图片，文字可选中复制）。
 - 「原网页」和文中的 http(s) 链接（包括视频页）交给系统默认浏览器打开。
@@ -50,7 +51,7 @@ cargo run -- --snap reader.png --scene reader --size 1180x760 --settle --at 2 --
 cargo run -- --list-scenes
 ```
 
-场景：`login`、`feed`、`feed-dark`、`reader`、`topic`、`topics`、`offline`、`settings`。
+场景：`login`、`feed`、`feed-dark`、`reader`、`topic`、`topics`、`offline`、`settings`、`shortcuts`。
 
 ## 打包
 

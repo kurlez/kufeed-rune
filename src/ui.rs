@@ -3,13 +3,16 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use rune::{
-    col, el, row, text, App, AppHandle, AppSpec, ColorScheme, Cx, El, GrowthSpec, Image, ImageCache,
-    ScrollPos, ScrollSpec, SurfaceFit, TextEdit, Tx, Waker,
+    col, el, icon, row, text, App, AppHandle, AppSpec, Color, ColorScheme, Cx, El, GrowthSpec, Icon,
+    Image, ImageCache, Key, KeyEvent, ScrollPos, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx,
+    Waker,
 };
 use rune_kit::{
-    math, Badge, BadgeVariant, Button, ButtonVariant, Kit, Markdown, MissingImage, PaletteSeed,
-    SegmentedControl, Switch, TextInput,
+    math, Button, ButtonVariant, ControlSize, Dialog, Kit, Markdown, MissingImage, PaletteSeed,
+    SegmentedControl, Switch, TextInput, glyphs,
 };
+
+use crate::keys::{self, Command};
 
 use crate::api::{CookieJar, Client};
 use crate::demo;
@@ -27,7 +30,7 @@ fn md_images() -> &'static Mutex<HashMap<String, Image>> {
     MD_IMAGES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Login,
     Feed,
@@ -67,6 +70,8 @@ pub struct AppState {
     reader_tab: usize,
     open_id: String,
     open_topic: String,
+    selected_id: String,
+    shortcuts_open: bool,
     username: TextEdit,
     password: TextEdit,
     search: TextEdit,
@@ -113,6 +118,8 @@ impl AppState {
             reader_tab: 0,
             open_id: String::new(),
             open_topic: String::new(),
+            selected_id: String::new(),
+            shortcuts_open: false,
             username: TextEdit::default(),
             password: TextEdit::default(),
             search: TextEdit::default(),
@@ -232,15 +239,9 @@ fn setup(s: &mut AppState, waker: Waker) {
     if s.demo || headless_capture() {
         for item in s.items.clone() {
             let key = format!("demo://poster/{}", item.id);
-            let img = cache.rgba(160, 100, demo::poster_rgba(&item.id, 160, 100));
-            s.images.insert(key, img);
+            s.images.insert(key, demo_cover(&cache, &item.id));
         }
-        let img = cache.rgba(320, 160, demo::poster_rgba("reader", 320, 160));
-        s.images.insert("demo://poster/reader".into(), img.clone());
-        if let Some(first) = s.items.first() {
-            s.images
-                .insert(format!("demo://poster/{}", first.id), cache.rgba(320, 160, demo::poster_rgba(&first.id, 320, 160)));
-        }
+        s.images.insert("demo://poster/reader".into(), demo_cover(&cache, "reader"));
         publish_images(s);
         s.cache = Some(cache);
         return;
@@ -249,6 +250,14 @@ fn setup(s: &mut AppState, waker: Waker) {
     load_disk_images(s);
     if s.signed_in {
         start_sync(s, false);
+    }
+}
+
+fn demo_cover(cache: &ImageCache, id: &str) -> Image {
+    if let Some(bytes) = demo::cover_png(id) {
+        cache.load(bytes.to_vec())
+    } else {
+        cache.rgba(720, 440, demo::poster_rgba(id, 720, 440))
     }
 }
 
@@ -302,19 +311,87 @@ fn poll(s: &mut AppState, now: f64, _tx: &mut Tx) -> bool {
 fn kit_of(s: &AppState) -> Kit {
     let seed = if s.dark {
         PaletteSeed {
-            bg: rune::hex("#1c1916").unwrap_or(rune::Color::BLACK),
-            fg: rune::hex("#f3ece3").unwrap_or(rune::Color::WHITE),
-            accent: rune::hex("#e0a07a").unwrap_or(rune::Color::WHITE),
+            bg: rune::hex("#141210").unwrap_or(rune::Color::BLACK),
+            fg: rune::hex("#f4efe6").unwrap_or(rune::Color::WHITE),
+            accent: rune::hex("#e2a07c").unwrap_or(rune::Color::WHITE),
         }
     } else {
         PaletteSeed {
-            bg: rune::hex("#f6f1e8").unwrap_or(rune::Color::WHITE),
-            fg: rune::hex("#2a241c").unwrap_or(rune::Color::BLACK),
-            accent: rune::hex("#9a3f2f").unwrap_or(rune::Color::BLACK),
+            bg: rune::hex("#f3eee6").unwrap_or(rune::Color::WHITE),
+            fg: rune::hex("#241e18").unwrap_or(rune::Color::BLACK),
+            accent: rune::hex("#8f3d2e").unwrap_or(rune::Color::BLACK),
         }
     };
     Kit::from_palette(seed)
 }
+
+fn title_style() -> TextStyle {
+    TextStyle::new(16.0, 620.0).lh(22.0)
+}
+
+fn reader_title_style() -> TextStyle {
+    TextStyle::new(28.0, 650.0).lh(36.0)
+}
+
+fn body_style() -> TextStyle {
+    TextStyle::new(14.0, 400.0).lh(23.0)
+}
+
+fn meta_style() -> TextStyle {
+    TextStyle::new(12.0, 450.0).lh(16.0)
+}
+
+fn hairline(s: &AppState, k: &Kit) -> Color {
+    if s.dark {
+        k.alpha(k.c.text_strong, 0.10)
+    } else {
+        k.alpha(k.c.text_strong, 0.08)
+    }
+}
+
+fn card_fill(s: &AppState, k: &Kit) -> Color {
+    if s.dark {
+        k.c.layer_01
+    } else {
+        rune::hex("#fffdf9").unwrap_or(k.c.layer_01)
+    }
+}
+
+fn keycap(label: &str, k: &Kit) -> El {
+    el()
+        .px(6.0)
+        .py(2.0)
+        .radius(5.0)
+        .border(1.0, k.c.border_base)
+        .fill(k.c.layer_02)
+        .child(text(label.to_string()).font(meta_style()).color(k.c.text_muted))
+}
+
+static ICON_FEED: Icon = Icon {
+    name: "df-feed",
+    view: 16.0,
+    body: r#"<rect x="2.5" y="2.5" width="11" height="11" rx="1.6" stroke="currentColor"/><path d="M5 6H11M5 8.5H11M5 11H8.5" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+static ICON_TOPIC: Icon = Icon {
+    name: "df-topic",
+    view: 16.0,
+    body: r#"<path d="M3 4.5H13M3 8H13M3 11.5H9.5" stroke="currentColor" stroke-linecap="round"/><circle cx="12.2" cy="11.5" r="1.3" fill="currentColor"/>"#,
+};
+static ICON_TODO: Icon = Icon {
+    name: "df-todo",
+    view: 16.0,
+    body: r#"<path d="M4 3.5H12V13L8 10.6L4 13V3.5Z" stroke="currentColor" stroke-linejoin="round"/>"#,
+};
+static ICON_SETTINGS: Icon = Icon {
+    name: "df-settings",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="2.1" stroke="currentColor"/><path d="M8 2.4V4M8 12V13.6M2.4 8H4M12 8H13.6M4.1 4.1L5.2 5.2M10.8 10.8L11.9 11.9M11.9 4.1L10.8 5.2M5.2 10.8L4.1 11.9" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+static ICON_MARK: Icon = Icon {
+    name: "df-mark",
+    view: 16.0,
+    body: r##"<rect x="2" y="2" width="12" height="12" rx="3" fill="currentColor"/><path d="M5 8.2L7.1 10.2L11.2 5.8" stroke="#fffaf4" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"##,
+};
 
 pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let k = kit_of(s);
@@ -322,13 +399,29 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         Page::Login => login_view(s, &k),
         _ => shell(s, &k),
     };
-    col().w_full().h_full().fill(k.c.page).child(body)
+    let frame = col().w_full().h_full().fill(k.c.page).child(body);
+    let mut overlays = Vec::new();
+    if s.shortcuts_open {
+        shortcuts_dialog(s, &k, &mut overlays);
+    }
+    rune_kit::root(frame, overlays)
 }
 
 fn shell(s: &AppState, k: &Kit) -> El {
     row()
         .w_full()
         .h_full()
+        .key_layer(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            if s.page == Page::Reader
+                && matches!(ev.key, Key::Tab)
+                && !ev.mods.shift
+                && !tx.text_focused()
+            {
+                s.reader_tab = 1 - s.reader_tab.min(1);
+                return true;
+            }
+            false
+        })
         .child(sidebar(s, k))
         .child(
             col()
@@ -341,43 +434,151 @@ fn shell(s: &AppState, k: &Kit) -> El {
 }
 
 fn sidebar(s: &AppState, k: &Kit) -> El {
-    let item = |label: &'static str, page: Page, current: Page| {
-        let active = page == current;
-        let mut b = Button::new(label).variant(if active {
-            ButtonVariant::Contrast
-        } else {
-            ButtonVariant::Ghost
-        });
-        b = b.on_press(move |s: &mut AppState| {
+    let unread = s
+        .items
+        .iter()
+        .filter(|it| !s.read.get(&it.id).map(|r| r.read).unwrap_or(false))
+        .count();
+    let todos = s.todos.iter().filter(|t| !t.deleted).count();
+    let current = match s.page {
+        Page::Reader => Page::Feed,
+        Page::Topic => Page::Topics,
+        other => other,
+    };
+    col()
+        .w(228.0)
+        .h_full()
+        .fill(if s.dark { k.c.layer_01 } else { rune::hex("#efe8dc").unwrap_or(k.c.layer_01) })
+        .border_sides([0.0, 1.0, 0.0, 0.0], hairline(s, k))
+        .padding(14.0)
+        .gap(6.0)
+        .child(
+            row()
+                .gap(10.0)
+                .items_center()
+                .px(6.0)
+                .py(6.0)
+                .child(icon(&ICON_MARK, 22.0).color(k.c.text_accent))
+                .child(
+                    col()
+                        .gap(1.0)
+                        .child(text("每日推荐").font(TextStyle::new(15.0, 650.0).lh(20.0)).color(k.c.text_strong))
+                        .child(text("本地优先阅读").font(meta_style()).color(k.c.text_muted)),
+                ),
+        )
+        .child(el().h(8.0))
+        .child(nav_item(s, k, "推荐", &ICON_FEED, Page::Feed, current, Some(unread)))
+        .child(nav_item(s, k, "主题", &ICON_TOPIC, Page::Topics, current, None))
+        .child(nav_item(s, k, "待办", &ICON_TODO, Page::Todo, current, Some(todos)))
+        .child(nav_item(s, k, "设置", &ICON_SETTINGS, Page::Settings, current, None))
+        .child(el().grow(1.0))
+        .child(
+            col()
+                .gap(8.0)
+                .px(4.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(status_dot(s, k))
+                        .child(
+                            text(link_label(s))
+                                .font(meta_style())
+                                .color(k.c.text_weak)
+                                .shrink()
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text(if s.username_label.is_empty() {
+                        "未登录".to_string()
+                    } else {
+                        s.username_label.clone()
+                    })
+                    .font(meta_style())
+                    .color(k.c.text_muted),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            Button::new("快捷键")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .leading(icon(&glyphs::KEYBOARD, 14.0).color(k.c.icon_muted))
+                                .on_press(|s: &mut AppState| s.shortcuts_open = !s.shortcuts_open)
+                                .build(k),
+                        )
+                        .child(keycap("?", k)),
+                ),
+        )
+}
+
+fn link_label(s: &AppState) -> String {
+    match s.link {
+        Link::Online => "已同步".into(),
+        Link::Offline => "离线缓存".into(),
+        Link::Syncing => "正在同步".into(),
+    }
+}
+
+fn status_dot(s: &AppState, k: &Kit) -> El {
+    let color = match s.link {
+        Link::Online => k.c.success.fg,
+        Link::Offline => k.c.warning.fg,
+        Link::Syncing => k.c.text_accent,
+    };
+    el().size(7.0, 7.0).radius(4.0).fill(color)
+}
+
+fn nav_item(
+    s: &AppState,
+    k: &Kit,
+    label: &'static str,
+    glyph: &'static Icon,
+    page: Page,
+    current: Page,
+    count: Option<usize>,
+) -> El {
+    let active = page == current;
+    let ink = if active { k.c.text_strong } else { k.c.text_weak };
+    let mut item = row()
+        .key(format!("nav-{}", label))
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .px(10.0)
+        .py(8.0)
+        .radius(10.0)
+        .fill(if active { k.alpha(k.c.text_accent, if s.dark { 0.18 } else { 0.12 }) } else { Color::TRANSPARENT })
+        .hover_fill(k.c.hover)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .on_press(move |s: &mut AppState| {
             if s.page == Page::Reader {
                 persist_progress(s);
             }
             s.page = page;
-        });
-        b.build(k)
-    };
-    col()
-        .w(188.0)
-        .h_full()
-        .fill(k.c.layer_01)
-        .padding(16.0)
-        .gap(8.0)
-        .child(text("每日推荐").font(k.ty.body_medium).color(k.c.text_strong))
-        .child(text("本地优先阅读").font(k.ty.small).color(k.c.text_weak))
-        .child(item("推荐", Page::Feed, s.page))
-        .child(item("主题", Page::Topics, s.page))
-        .child(item("待办", Page::Todo, s.page))
-        .child(item("设置", Page::Settings, s.page))
-        .child(el().grow(1.0))
-        .child(
-            text(if s.username_label.is_empty() {
-                "未登录".to_string()
-            } else {
-                s.username_label.clone()
-            })
-            .font(k.ty.small)
-            .color(k.c.text_muted),
-        )
+            s.shortcuts_open = false;
+        })
+        .child(icon(glyph, 16.0).color(if active { k.c.text_accent } else { k.c.icon_muted }))
+        .child(text(label).font(TextStyle::new(13.0, if active { 620.0 } else { 500.0 }).lh(18.0)).color(ink).grow(1.0));
+    if let Some(n) = count.filter(|n| *n > 0) {
+        item = item.child(
+            el()
+                .px(6.0)
+                .py(1.0)
+                .radius(8.0)
+                .fill(if active { k.c.bg_accent } else { k.c.layer_02 })
+                .child(
+                    text(n.to_string())
+                        .font(TextStyle::new(11.0, 600.0).lh(14.0))
+                        .color(if active { k.c.submit_fg } else { k.c.text_muted }),
+                ),
+        );
+    }
+    item
 }
 
 fn header(s: &AppState, k: &Kit) -> El {
@@ -393,13 +594,14 @@ fn header(s: &AppState, k: &Kit) -> El {
                 .w_full()
                 .items_center()
                 .gap(12.0)
-                .px(20.0)
-                .py(12.0)
-                .child(text(label).font(k.ty.small_medium).color(tone))
+                .px(24.0)
+                .py(14.0)
+                .child(text(page_title(s)).font(TextStyle::new(18.0, 650.0).lh(24.0)).color(k.c.text_strong))
+                .child(text(label).font(meta_style()).color(tone))
                 .child(
                     text(s.status.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_weak)
+                        .font(meta_style())
+                        .color(k.c.text_muted)
                         .shrink()
                         .truncate(),
                 )
@@ -407,24 +609,16 @@ fn header(s: &AppState, k: &Kit) -> El {
                 .child(
                     Button::new(if s.dark { "浅色" } else { "深色" })
                         .variant(ButtonVariant::Ghost)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            s.dark = !s.dark;
-                            tx.set_color_scheme(if s.dark {
-                                ColorScheme::Dark
-                            } else {
-                                ColorScheme::Light
-                            });
-                            if !s.demo {
-                                if let Ok(db) = Db::open(&s.home) {
-                                    let _ = db.set_meta("dark", if s.dark { "1" } else { "0" });
-                                }
-                            }
-                        })
+                        .control_size(ControlSize::Small)
+                        .shortcut("D")
+                        .on_press(|s: &mut AppState, tx: &mut Tx| toggle_theme(s, tx))
                         .build(k),
                 )
                 .child(
                     Button::new("同步")
                         .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .shortcut("R")
                         .on_press(|s: &mut AppState| start_sync(s, true))
                         .build(k),
                 ),
@@ -432,18 +626,28 @@ fn header(s: &AppState, k: &Kit) -> El {
         .child(if s.link == Link::Offline {
             row()
                 .w_full()
-                .px(20.0)
+                .px(24.0)
                 .py(8.0)
                 .fill(k.c.warning.bg)
                 .child(
                     text("当前离线。正在显示本地缓存，恢复网络后会自动同步。")
-                        .font(k.ty.small)
+                        .font(meta_style())
                         .color(k.c.warning.fg)
                         .wrap(),
                 )
         } else {
             el().h(0.0)
         })
+}
+
+fn page_title(s: &AppState) -> &'static str {
+    match s.page {
+        Page::Feed | Page::Login => "推荐",
+        Page::Reader => "阅读",
+        Page::Topics | Page::Topic => "主题",
+        Page::Todo => "待办",
+        Page::Settings => "设置",
+    }
 }
 
 fn page_body(s: &AppState, k: &Kit) -> El {
@@ -468,16 +672,24 @@ fn login_view(s: &AppState, k: &Kit) -> El {
                 .w(420.0)
                 .gap(14.0)
                 .padding(28.0)
-                .radius(16.0)
-                .fill(k.c.layer_01)
-                .child(text("每日推荐").font(k.ty.body_medium).color(k.c.text_strong))
+                .radius(18.0)
+                .fill(card_fill(s, k))
+                .border(1.0, hairline(s, k))
+                .shadow(10.0, 28.0, k.alpha(k.c.black, if s.dark { 0.35 } else { 0.08 }))
+                .child(
+                    row()
+                        .gap(10.0)
+                        .items_center()
+                        .child(icon(&ICON_MARK, 22.0).color(k.c.text_accent))
+                        .child(text("每日推荐").font(TextStyle::new(20.0, 650.0).lh(26.0)).color(k.c.text_strong)),
+                )
                 .child(
                     text("登录后同步你的推荐。已缓存的文章可以离线阅读。")
-                        .font(k.ty.small)
+                        .font(body_style())
                         .color(k.c.text_weak)
                         .wrap(),
                 )
-                .child(text("用户名").font(k.ty.small_medium).color(k.c.text_strong))
+                .child(text("用户名").font(meta_style()).color(k.c.text_strong))
                 .child(
                     TextInput::new(&s.username)
                         .label("用户名")
@@ -486,7 +698,7 @@ fn login_view(s: &AppState, k: &Kit) -> El {
                         .on_edit(|s: &mut AppState| &mut s.username)
                         .build(k),
                 )
-                .child(text("口令").font(k.ty.small_medium).color(k.c.text_strong))
+                .child(text("口令").font(meta_style()).color(k.c.text_strong))
                 .child(
                     TextInput::new(&s.password)
                         .label("口令")
@@ -503,7 +715,7 @@ fn login_view(s: &AppState, k: &Kit) -> El {
                     } else {
                         s.login_error.clone()
                     })
-                    .font(k.ty.small)
+                    .font(meta_style())
                     .color(if s.login_error.is_empty() {
                         k.c.text_muted
                     } else {
@@ -535,17 +747,12 @@ fn feed_view(s: &AppState, k: &Kit) -> El {
             2 => Filter::Bookmarked,
             _ => Filter::All,
         };
+        ensure_selection(s);
     })
     .build(k);
 
     let mut source_labels = vec!["全部来源".to_string()];
-    let mut sources = Vec::new();
-    for it in &s.items {
-        if !it.source.is_empty() && !sources.iter().any(|x| x == &it.source) {
-            sources.push(it.source.clone());
-        }
-    }
-    sources.sort();
+    let sources = source_labels_for(s);
     source_labels.extend(sources.iter().cloned());
     let source_idx = if s.source.is_empty() {
         0
@@ -568,36 +775,36 @@ fn feed_view(s: &AppState, k: &Kit) -> El {
         .child(
             col()
                 .w_full()
-                .gap(8.0)
-                .px(20.0)
-                .py(8.0)
+                .gap(10.0)
+                .px(24.0)
+                .pt(4.0)
+                .pb(12.0)
                 .child(
                     row()
-                        .gap(10.0)
+                        .w_full()
+                        .gap(12.0)
                         .items_center()
                         .child(filters)
                         .child(
-                            TextInput::new(&s.search)
-                                .label("搜索")
-                                .placeholder("搜索标题、摘要和已缓存正文")
-                                .width(Some(280.0))
-                                .on_edit(|s: &mut AppState| &mut s.search)
-                                .build(k),
+                            el().key("feed-search").grow(1.0).max_w(360.0).child(
+                                TextInput::new(&s.search)
+                                    .label("搜索")
+                                    .placeholder("搜索标题、摘要和正文")
+                                    .leading_icon(&glyphs::SEARCH)
+                                    .trailing(keycap("/", k))
+                                    .width(None)
+                                    .on_edit(|s: &mut AppState| &mut s.search)
+                                    .build(k),
+                            ),
                         )
+                        .child(el().grow(1.0))
                         .child(
                             text(format!("{count} 篇"))
-                                .font(k.ty.small)
+                                .font(meta_style())
                                 .color(k.c.text_muted),
                         ),
                 )
-                .child(chip_row(k, "来源", &source_labels, source_idx, move |s, i| {
-                    s.source = if i == 0 {
-                        String::new()
-                    } else {
-                        source_labels_for(s).get(i - 1).cloned().unwrap_or_default()
-                    };
-                }))
-                .child(category_row(s, k, &cats)),
+                .child(filter_chips(s, k, &source_labels, source_idx, &cats)),
         )
         .child(
             col()
@@ -613,7 +820,7 @@ fn feed_view(s: &AppState, k: &Kit) -> El {
                         .growth(GrowthSpec::default())
                         .virtual_rows(
                             count,
-                            128.0,
+                            148.0,
                             |s: &AppState, i| {
                                 visible_ids(s)
                                     .get(i)
@@ -638,46 +845,56 @@ fn source_labels_for(s: &AppState) -> Vec<String> {
     sources
 }
 
-fn chip_row(
-    k: &Kit,
-    _title: &str,
-    labels: &[String],
-    selected: usize,
-    pick: impl Fn(&mut AppState, usize) + Clone + 'static,
-) -> El {
-    let mut row_el = row().gap(6.0).items_center().flex_wrap();
-    for (i, label) in labels.iter().enumerate() {
-        let pick = pick.clone();
-        row_el = row_el.child(
-            Button::new(label.clone())
-                .variant(if i == selected {
-                    ButtonVariant::Neutral
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .on_press(move |s: &mut AppState| pick(s, i))
-                .build(k),
-        );
-    }
-    row_el
-}
-
-fn category_row(s: &AppState, k: &Kit, cats: &[String]) -> El {
-    let mut labels = vec!["全部分类".to_string()];
+fn filter_chips(s: &AppState, k: &Kit, sources: &[String], source_idx: usize, cats: &[String]) -> El {
+    let mut labels = sources.to_vec();
+    labels.push("全部分类".into());
     labels.extend(cats.iter().cloned());
-    let selected = if s.category.is_empty() {
+    let cat_selected = if s.category.is_empty() {
         0
     } else {
         cats.iter().position(|c| c == &s.category).map(|i| i + 1).unwrap_or(0)
     };
+    let source_count = sources.len();
     let cats = cats.to_vec();
-    chip_row(k, "分类", &labels, selected, move |s, i| {
-        s.category = if i == 0 {
-            String::new()
+    let sources = sources.to_vec();
+    let mut row_el = row().gap(6.0).items_center().flex_wrap();
+    for (i, label) in labels.iter().enumerate() {
+        let active = if i < source_count {
+            i == source_idx
         } else {
-            cats.get(i - 1).cloned().unwrap_or_default()
+            i - source_count == cat_selected
         };
-    })
+        let sources = sources.clone();
+        let cats = cats.clone();
+        row_el = row_el.child(
+            Button::new(label.clone())
+                .variant(if active {
+                    ButtonVariant::Neutral
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    if i < source_count {
+                        s.source = if i == 0 {
+                            String::new()
+                        } else {
+                            sources.get(i).cloned().unwrap_or_default()
+                        };
+                    } else {
+                        let cat_i = i - source_count;
+                        s.category = if cat_i == 0 {
+                            String::new()
+                        } else {
+                            cats.get(cat_i - 1).cloned().unwrap_or_default()
+                        };
+                    }
+                    ensure_selection(s);
+                })
+                .build(k),
+        );
+    }
+    row_el
 }
 
 fn visible_ids(s: &AppState) -> Vec<String> {
@@ -734,6 +951,14 @@ fn visible_ids(s: &AppState) -> Vec<String> {
         .collect()
 }
 
+fn ensure_selection(s: &mut AppState) {
+    let ids = visible_ids(s);
+    if ids.iter().any(|id| id == &s.selected_id) {
+        return;
+    }
+    s.selected_id = ids.first().cloned().unwrap_or_default();
+}
+
 fn feed_row(s: &AppState, index: usize) -> El {
     let k = kit_of(s);
     let ids = visible_ids(s);
@@ -745,77 +970,103 @@ fn feed_row(s: &AppState, index: usize) -> El {
     };
     let read = s.read.get(&item.id).map(|r| r.read).unwrap_or(false);
     let bookmarked = s.todos.iter().any(|t| !t.deleted && (t.id == item.id || t.feed_id == item.id));
-    let topic = item
-        .topic_ids
-        .first()
-        .cloned()
-        .or_else(|| {
-            s.topics
-                .iter()
-                .find(|t| t.items.iter().any(|id| id == &item.id))
-                .map(|t| t.title.clone())
-        })
-        .unwrap_or_default();
+    let selected = s.selected_id == item.id;
     let open_id = item.id.clone();
-    let poster = poster_el(s, item, &k);
+    let select_id = item.id.clone();
+    let poster = poster_el(s, item, &k, 132.0, 88.0);
     row()
         .key(format!("feed-{}", item.id))
         .w_full()
-        .gap(12.0)
-        .px(20.0)
-        .py(10.0)
-        .items_center()
-        .on_press(move |s: &mut AppState, tx: &mut Tx| open_article(s, &open_id, tx))
-        .child(poster)
+        .px(24.0)
+        .py(6.0)
         .child(
-            col()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(4.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .items_center()
-                        .child(
-                            text(item.title.clone())
-                                .font(k.ty.body_medium)
-                                .color(if read { k.c.text_weak } else { k.c.text_strong })
-                                .shrink()
-                                .truncate(),
-                        )
-                        .child(if read {
-                            Badge::new("已读").variant(BadgeVariant::Subtle).build(&k).self_start()
-                        } else {
-                            Badge::new("未读").variant(BadgeVariant::Accent).build(&k).self_start()
-                        })
-                        .child(if bookmarked {
-                            Badge::new("书签").variant(BadgeVariant::Neutral).build(&k).self_start()
-                        } else {
-                            el().w(0.0)
-                        }),
-                )
-                .child(
-                    text(format!("{} · {} · {}", item.source, item.date, item.category))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate(),
-                )
-                .child(
-                    text(item.takeaway.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_weak)
-                        .wrap()
-                        .max_lines(2),
-                )
-                .child(if topic.is_empty() {
-                    el().h(0.0)
+            row()
+                .w_full()
+                .gap(16.0)
+                .padding(12.0)
+                .radius(14.0)
+                .fill(if selected {
+                    k.alpha(k.c.text_accent, if s.dark { 0.14 } else { 0.08 })
                 } else {
-                    Badge::new(topic).variant(BadgeVariant::Subtle).build(&k).self_start()
-                }),
+                    card_fill(s, &k)
+                })
+                .border(1.0, if selected { k.c.border_focus } else { hairline(s, &k) })
+                .shadow(1.0, 8.0, k.alpha(k.c.black, if s.dark { 0.28 } else { 0.05 }))
+                .hover_fill(k.c.hover)
+                .hover_border(if selected { k.c.border_focus } else { k.c.border_strong })
+                .focusable(true)
+                .focus_ring(2.0, 2.0, k.c.border_focus)
+                .focus_ring_radius(14.0)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.selected_id = select_id.clone();
+                    open_article(s, &open_id, tx);
+                })
+                .child(poster)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .gap(6.0)
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .items_center()
+                                .child(if read {
+                                    el().w(0.0)
+                                } else {
+                                    el().size(7.0, 7.0).radius(4.0).fill(k.c.text_accent)
+                                })
+                                .child(
+                                    text(item.title.clone())
+                                        .font(title_style())
+                                        .color(if read { k.c.text_weak } else { k.c.text_strong })
+                                        .shrink()
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .items_center()
+                                .child(meta_pill(&item.source, &k, s))
+                                .child(meta_pill(&item.category, &k, s))
+                                .child(text(item.date.clone()).font(meta_style()).color(k.c.text_muted))
+                                .child(if bookmarked {
+                                    meta_pill("书签", &k, s)
+                                } else {
+                                    el().w(0.0)
+                                })
+                                .child(if read {
+                                    text("已读").font(meta_style()).color(k.c.text_muted)
+                                } else {
+                                    text("未读").font(meta_style()).color(k.c.text_accent)
+                                }),
+                        )
+                        .child(
+                            text(item.takeaway.clone())
+                                .font(body_style())
+                                .color(if read { k.c.text_muted } else { k.c.text_weak })
+                                .wrap()
+                                .max_lines(2),
+                        ),
+                ),
         )
 }
 
-fn poster_el(s: &AppState, item: &Item, k: &Kit) -> El {
+fn meta_pill(label: &str, k: &Kit, s: &AppState) -> El {
+    if label.is_empty() {
+        return el().w(0.0);
+    }
+    el()
+        .px(7.0)
+        .py(2.0)
+        .radius(7.0)
+        .fill(if s.dark { k.c.layer_02 } else { k.c.layer_01 })
+        .border(1.0, hairline(s, k))
+        .child(text(label.to_string()).font(meta_style()).color(k.c.text_weak))
+}
+
+fn poster_el(s: &AppState, item: &Item, k: &Kit, w: f32, h: f32) -> El {
     let key = if s.demo {
         format!("demo://poster/{}", item.id)
     } else {
@@ -825,18 +1076,18 @@ fn poster_el(s: &AppState, item: &Item, k: &Kit) -> El {
     };
     if let Some(img) = s.images.get(&key) {
         el()
-            .size(92.0, 64.0)
-            .radius(8.0)
-            .clip_rounded(8.0)
+            .size(w, h)
+            .radius(10.0)
+            .clip_rounded(10.0)
             .pixels_fit(img.pixels(), SurfaceFit::Fill)
     } else {
         let ch = item.title.chars().next().unwrap_or('读');
         col()
-            .size(92.0, 64.0)
-            .radius(8.0)
+            .size(w, h)
+            .radius(10.0)
             .fill(k.c.bg_accent)
             .center()
-            .child(text(ch.to_string()).font(k.ty.body_medium).color(k.c.submit_fg))
+            .child(text(ch.to_string()).font(title_style()).color(k.c.submit_fg))
     }
 }
 
@@ -850,7 +1101,11 @@ fn reader_view(s: &AppState, k: &Kit) -> El {
         .cloned()
         .or_else(|| item.map(|it| it.takeaway.clone()))
         .unwrap_or_else(|| "这篇还没有缓存正文。联网后打开即可下载。".into());
+    let show_title = !body_starts_with_title(&body, &title);
     let url = item.map(|it| it.url.clone()).unwrap_or_default();
+    let source = item.map(|it| it.source.clone()).unwrap_or_default();
+    let date = item.map(|it| it.date.clone()).unwrap_or_default();
+    let category = item.map(|it| it.category.clone()).unwrap_or_default();
     let read = s.read.get(&s.open_id).map(|r| r.read).unwrap_or(false);
     let bookmarked = s
         .todos
@@ -861,51 +1116,54 @@ fn reader_view(s: &AppState, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .child(
-            col()
+            row()
+                .w_full()
                 .gap(8.0)
+                .items_center()
                 .px(24.0)
                 .py(8.0)
                 .child(
-                    row().child(
-                        Button::new("返回列表")
-                            .variant(ButtonVariant::Ghost)
-                            .on_press(|s: &mut AppState| {
-                                persist_progress(s);
-                                s.page = Page::Feed;
-                            })
-                            .build(k),
-                    ),
+                    Button::new("返回")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .shortcut("Esc")
+                        .on_press(|s: &mut AppState| {
+                            persist_progress(s);
+                            s.page = Page::Feed;
+                        })
+                        .build(k),
                 )
-                .child(text(title).font(k.ty.body_medium).color(k.c.text_strong).wrap())
                 .child(
-                    row()
-                        .gap(8.0)
-                        .items_center()
-                        .child(
-                            SegmentedControl::new(&["中文摘要", "原文·译文"], Some(s.reader_tab))
-                                .key("reader-tabs")
-                                .width(Some(240.0))
-                                .on_pick(|s: &mut AppState, i, _| s.reader_tab = i)
-                                .build(k),
-                        )
-                        .child(
-                            Button::new(if read { "标为未读" } else { "标为已读" })
-                                .variant(ButtonVariant::Neutral)
-                                .on_press(|s: &mut AppState| toggle_read(s))
-                                .build(k),
-                        )
-                        .child(
-                            Button::new(if bookmarked { "取消书签" } else { "加入书签" })
-                                .variant(ButtonVariant::Neutral)
-                                .on_press(|s: &mut AppState| toggle_bookmark(s))
-                                .build(k),
-                        )
-                        .child(
-                            Button::new("原网页")
-                                .variant(ButtonVariant::Ghost)
-                                .on_press(move |_s: &mut AppState| open_external(&url))
-                                .build(k),
-                        ),
+                    SegmentedControl::new(&["中文摘要", "原文·译文"], Some(s.reader_tab))
+                        .key("reader-tabs")
+                        .width(Some(220.0))
+                        .on_pick(|s: &mut AppState, i, _| s.reader_tab = i)
+                        .build(k),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    Button::new(if read { "标为未读" } else { "标为已读" })
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .shortcut("M")
+                        .on_press(|s: &mut AppState| toggle_read(s))
+                        .build(k),
+                )
+                .child(
+                    Button::new(if bookmarked { "取消书签" } else { "加入书签" })
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .shortcut("B")
+                        .on_press(|s: &mut AppState| toggle_bookmark(s))
+                        .build(k),
+                )
+                .child(
+                    Button::new("原网页")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .shortcut("V")
+                        .on_press(move |_s: &mut AppState| open_external(&url))
+                        .build(k),
                 ),
         )
         .child(
@@ -914,7 +1172,6 @@ fn reader_view(s: &AppState, k: &Kit) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .px(24.0)
                 .scroll(ScrollSpec::default())
                 .on_scroll_offset_state(|s: &mut AppState, pos: ScrollPos, tx: &mut Tx| {
                     if let Some(y) = s.restore_y.take() {
@@ -924,42 +1181,92 @@ fn reader_view(s: &AppState, k: &Kit) -> El {
                     s.scroll_d = pos.max[1].max(pos.drawn[1]);
                 })
                 .child(
-                    Markdown::new(body)
-                        .key(format!("md-{}-{}", s.open_id, s.reader_tab))
-                        .selectable(true)
-                        .windowed(true)
-                        .missing_image(MissingImage::AltText)
-                        .images(|src| md_images().lock().ok().and_then(|m| m.get(src).cloned()))
-                        .on_link(|_s: &mut AppState, url| open_external(url))
-                        .build(k),
+                    col()
+                        .w_full()
+                        .items_center()
+                        .child(
+                            col()
+                                .w_full()
+                                .max_w(760.0)
+                                .gap(14.0)
+                                .px(28.0)
+                                .py(12.0)
+                                .child(
+                                    row()
+                                        .gap(8.0)
+                                        .items_center()
+                                        .child(meta_pill(&source, k, s))
+                                        .child(meta_pill(&category, k, s))
+                                        .child(text(date).font(meta_style()).color(k.c.text_muted)),
+                                )
+                                .child(if show_title {
+                                    text(title)
+                                        .font(reader_title_style())
+                                        .color(k.c.text_strong)
+                                        .wrap()
+                                } else {
+                                    el().h(0.0)
+                                })
+                                .child(
+                                    Markdown::new(body)
+                                        .key(format!("md-{}-{}", s.open_id, s.reader_tab))
+                                        .selectable(true)
+                                        .windowed(true)
+                                        .missing_image(MissingImage::AltText)
+                                        .images(|src| md_images().lock().ok().and_then(|m| m.get(src).cloned()))
+                                        .on_link(|_s: &mut AppState, url| open_external(url))
+                                        .build(k),
+                                )
+                                .child(el().h(32.0)),
+                        ),
                 ),
         )
 }
 
+fn body_starts_with_title(body: &str, title: &str) -> bool {
+    let Some(line) = body.lines().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let heading = line.trim().trim_start_matches('#').trim();
+    !title.is_empty() && (heading == title || line.contains(title))
+}
+
 fn topics_view(s: &AppState, k: &Kit) -> El {
-    let mut list = col().w_full().gap(8.0).padding(20.0);
+    let mut list = col().w_full().gap(12.0).padding(24.0).max_w(920.0);
     if s.topics.is_empty() {
-        list = list.child(text("还没有主题。同步之后会出现在这里。").font(k.ty.body).color(k.c.text_weak));
+        list = list.child(text("还没有主题。同步之后会出现在这里。").font(body_style()).color(k.c.text_weak));
     }
     for topic in &s.topics {
         let id = topic.id.clone();
+        let count = topic.items.len();
         list = list.child(
             col()
                 .key(format!("topic-{}", topic.id))
                 .w_full()
-                .gap(4.0)
-                .padding(14.0)
-                .radius(12.0)
-                .fill(k.c.layer_01)
+                .gap(8.0)
+                .padding(18.0)
+                .radius(14.0)
+                .fill(card_fill(s, k))
+                .border(1.0, hairline(s, k))
+                .shadow(1.0, 8.0, k.alpha(k.c.black, if s.dark { 0.24 } else { 0.04 }))
+                .hover_fill(k.c.hover)
+                .focusable(true)
+                .focus_ring(2.0, 2.0, k.c.border_focus)
                 .on_press(move |s: &mut AppState| {
                     s.open_topic = id.clone();
                     s.page = Page::Topic;
                 })
-                .child(text(topic.title.clone()).font(k.ty.body_medium).color(k.c.text_strong).wrap())
-                .child(text(topic.updated.clone()).font(k.ty.small).color(k.c.text_muted))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(text(topic.title.clone()).font(title_style()).color(k.c.text_strong).wrap().grow(1.0))
+                        .child(meta_pill(&format!("{count} 篇"), k, s)),
+                )
+                .child(text(topic.updated.clone()).font(meta_style()).color(k.c.text_muted))
                 .child(
                     text(topic.narrative.clone())
-                        .font(k.ty.small)
+                        .font(body_style())
                         .color(k.c.text_weak)
                         .wrap()
                         .max_lines(3),
@@ -976,7 +1283,7 @@ fn topics_view(s: &AppState, k: &Kit) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .child(list),
+                .child(col().w_full().items_center().child(list)),
         )
 }
 
@@ -984,30 +1291,55 @@ fn topic_detail(s: &AppState, k: &Kit) -> El {
     let topic = s.topics.iter().find(|t| t.id == s.open_topic);
     let title = topic.map(|t| t.title.clone()).unwrap_or_else(|| "主题".into());
     let narrative = topic.map(|t| t.narrative.clone()).unwrap_or_default();
+    let updated = topic.map(|t| t.updated.clone()).unwrap_or_default();
     let ids = topic.map(|t| t.items.clone()).unwrap_or_default();
-    let mut timeline = col().gap(8.0).w_full();
+    let mut timeline = col().gap(0.0).w_full();
     if ids.is_empty() {
         timeline = timeline.child(
             text("这个主题还没有关联文章。")
-                .font(k.ty.small)
+                .font(body_style())
                 .color(k.c.text_muted),
         );
     }
-    for id in ids {
+    let last = ids.len().saturating_sub(1);
+    for (index, id) in ids.into_iter().enumerate() {
         if let Some(item) = s.items.iter().find(|it| it.id == id) {
             let open_id = item.id.clone();
+            let card = col()
+                .grow(1.0)
+                .gap(4.0)
+                .padding(14.0)
+                .radius(12.0)
+                .fill(card_fill(s, k))
+                .border(1.0, hairline(s, k))
+                .hover_fill(k.c.hover)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| open_article(s, &open_id, tx))
+                .child(text(item.date.clone()).font(meta_style()).color(k.c.text_muted))
+                .child(text(item.title.clone()).font(title_style()).color(k.c.text_strong).wrap())
+                .child(text(item.source.clone()).font(meta_style()).color(k.c.text_weak));
+            let body = if index == last {
+                card
+            } else {
+                col().grow(1.0).child(card).child(el().h(16.0))
+            };
             timeline = timeline.child(
-                col()
+                row()
                     .key(format!("tl-{}", item.id))
                     .w_full()
-                    .gap(2.0)
-                    .padding(12.0)
-                    .radius(10.0)
-                    .fill(k.c.layer_01)
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| open_article(s, &open_id, tx))
-                    .child(text(item.date.clone()).font(k.ty.small).color(k.c.text_muted))
-                    .child(text(item.title.clone()).font(k.ty.body_medium).color(k.c.text_strong).wrap())
-                    .child(text(item.source.clone()).font(k.ty.small).color(k.c.text_weak)),
+                    .gap(14.0)
+                    .items_stretch()
+                    .child(
+                        col()
+                            .w(16.0)
+                            .items_center()
+                            .child(el().size(9.0, 9.0).radius(5.0).fill(k.c.text_accent))
+                            .child(if index == last {
+                                el().w(2.0).h(0.0)
+                            } else {
+                                el().w(2.0).grow(1.0).fill(k.c.border_strong)
+                            }),
+                    )
+                    .child(body),
             );
         }
     }
@@ -1016,9 +1348,10 @@ fn topic_detail(s: &AppState, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .child(
-            row().px(24.0).child(
+            row().px(24.0).py(4.0).child(
                 Button::new("返回主题")
                     .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
                     .on_press(|s: &mut AppState| s.page = Page::Topics)
                     .build(k),
             ),
@@ -1028,55 +1361,70 @@ fn topic_detail(s: &AppState, k: &Kit) -> El {
                 .key("topic-scroll")
                 .grow(1.0)
                 .min_h(0.0)
-                .px(24.0)
                 .scroll(ScrollSpec::default())
                 .child(
                     col()
-                        .gap(12.0)
-                        .py(8.0)
-                        .child(text(title).font(k.ty.body_medium).color(k.c.text_strong).wrap())
+                        .w_full()
+                        .items_center()
                         .child(
-                            Markdown::new(narrative)
-                                .key(format!("topic-md-{}", s.open_topic))
-                                .selectable(true)
-                                .on_link(|_s: &mut AppState, url| open_external(url))
-                                .build(k),
-                        )
-                        .child(text("相关文章").font(k.ty.small_medium).color(k.c.text_strong))
-                        .child(timeline),
+                            col()
+                                .w_full()
+                                .max_w(760.0)
+                                .gap(14.0)
+                                .px(28.0)
+                                .py(8.0)
+                                .child(text(updated).font(meta_style()).color(k.c.text_muted))
+                                .child(text(title).font(reader_title_style()).color(k.c.text_strong).wrap())
+                                .child(
+                                    Markdown::new(narrative)
+                                        .key(format!("topic-md-{}", s.open_topic))
+                                        .selectable(true)
+                                        .on_link(|_s: &mut AppState, url| open_external(url))
+                                        .build(k),
+                                )
+                                .child(text("相关文章").font(TextStyle::new(13.0, 620.0).lh(18.0)).color(k.c.text_strong))
+                                .child(timeline)
+                                .child(el().h(24.0)),
+                        ),
                 ),
         )
 }
 
 fn todo_view(s: &AppState, k: &Kit) -> El {
-    let mut list = col().w_full().gap(8.0).padding(20.0);
+    let mut list = col().w_full().gap(10.0).padding(24.0).max_w(860.0);
     let live: Vec<&TodoItem> = s.todos.iter().filter(|t| !t.deleted).collect();
     if live.is_empty() {
-        list = list.child(text("还没有书签。在文章里点「加入书签」。").font(k.ty.body).color(k.c.text_weak).wrap());
+        list = list.child(text("还没有书签。在文章里按 B，或点「加入书签」。").font(body_style()).color(k.c.text_weak).wrap());
     }
     for todo in live {
         let id = todo.id.clone();
         let feed = if todo.feed_id.is_empty() { todo.id.clone() } else { todo.feed_id.clone() };
+        let selected = s.selected_id == feed;
         list = list.child(
             row()
                 .key(format!("todo-{}", todo.id))
                 .w_full()
-                .gap(8.0)
+                .gap(12.0)
                 .items_center()
-                .padding(12.0)
-                .radius(10.0)
-                .fill(k.c.layer_01)
+                .padding(14.0)
+                .radius(12.0)
+                .fill(if selected { k.alpha(k.c.text_accent, 0.10) } else { card_fill(s, k) })
+                .border(1.0, if selected { k.c.border_focus } else { hairline(s, k) })
                 .child(
                     col()
                         .grow(1.0)
-                        .gap(2.0)
-                        .on_press(move |s: &mut AppState, tx: &mut Tx| open_article(s, &feed, tx))
-                        .child(text(todo.title.clone()).font(k.ty.body_medium).color(k.c.text_strong).wrap())
-                        .child(text(format!("{} · {}", todo.date, todo.status)).font(k.ty.small).color(k.c.text_muted)),
+                        .gap(4.0)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.selected_id = feed.clone();
+                            open_article(s, &feed, tx);
+                        })
+                        .child(text(todo.title.clone()).font(title_style()).color(k.c.text_strong).wrap())
+                        .child(text(format!("{} · {}", todo.date, todo.status)).font(meta_style()).color(k.c.text_muted)),
                 )
                 .child(
                     Button::new("移除")
                         .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| remove_bookmark(s, &id))
                         .build(k),
                 ),
@@ -1085,12 +1433,163 @@ fn todo_view(s: &AppState, k: &Kit) -> El {
     col()
         .grow(1.0)
         .min_h(0.0)
-        .child(col().key("todo-scroll").grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
+        .child(
+            col()
+                .key("todo-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(col().w_full().items_center().child(list)),
+        )
+}
+
+fn settings_section(s: &AppState, k: &Kit, title: &str, helper: &str, body: El) -> El {
+    col()
+        .w_full()
+        .gap(8.0)
+        .padding(14.0)
+        .radius(14.0)
+        .fill(card_fill(s, k))
+        .border(1.0, hairline(s, k))
+        .child(text(title.to_string()).font(TextStyle::new(15.0, 650.0).lh(20.0)).color(k.c.text_strong))
+        .child(text(helper.to_string()).font(meta_style()).color(k.c.text_muted).wrap())
+        .child(body)
 }
 
 fn settings_view(s: &AppState, k: &Kit) -> El {
     let usage = format_bytes(s.image_usage);
     let cap = format_bytes(s.image_max);
+    let server = col()
+        .gap(10.0)
+        .child(
+            TextInput::new(&s.server_edit)
+                .label("服务器")
+                .width(Some(420.0))
+                .on_edit(|s: &mut AppState| &mut s.server_edit)
+                .build(k),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("使用主站")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| {
+                            s.server_edit = TextEdit::new(DEFAULT_SERVER);
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new("使用镜像")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| {
+                            s.server_edit = TextEdit::new(MIRROR_SERVER);
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new("保存服务器")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| save_server(s))
+                        .build(k),
+                ),
+        );
+    let appearance = col().gap(10.0).child(
+        Switch::new(s.dark)
+            .label("深色外观")
+            .on_toggle_tx(|s: &mut AppState, tx: &mut Tx| toggle_theme(s, tx))
+            .build(k),
+    );
+    let cache = col()
+        .gap(10.0)
+        .child(text(format!("图片缓存 {usage} / {cap}")).font(body_style()).color(k.c.text_weak))
+        .child(text("图片缓存上限（MB）").font(meta_style()).color(k.c.text_strong))
+        .child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    TextInput::new(&s.image_max_edit)
+                        .label("图片缓存上限")
+                        .width(Some(120.0))
+                        .on_edit(|s: &mut AppState| &mut s.image_max_edit)
+                        .build(k),
+                )
+                .child(
+                    Button::new("保存上限")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| save_image_max(s))
+                        .build(k),
+                ),
+        )
+        .child(
+            row().child(
+                Button::new("清除图片缓存")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| clear_images(s))
+                    .build(k),
+            ),
+        )
+        .child(text("预缓存篇数").font(meta_style()).color(k.c.text_strong))
+        .child(
+            TextInput::new(&s.precache_edit)
+                .label("预缓存篇数")
+                .width(Some(120.0))
+                .on_edit(|s: &mut AppState| &mut s.precache_edit)
+                .build(k),
+        )
+        .child(
+            Switch::new(s.auto_precache)
+                .label("同步时自动预缓存")
+                .on_toggle(|s: &mut AppState| {
+                    s.auto_precache = !s.auto_precache;
+                    if !s.demo {
+                        if let Ok(db) = Db::open(&s.home) {
+                            let _ = db.set_meta("auto_precache", if s.auto_precache { "1" } else { "0" });
+                        }
+                    }
+                })
+                .build(k),
+        )
+        .child(
+            row().child(
+                Button::new("立即预缓存")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| {
+                        if let Ok(n) = s.precache_edit.text.trim().parse::<u32>() {
+                            s.precache_n = n.clamp(1, 200);
+                        }
+                        start_sync(s, true);
+                    })
+                    .build(k),
+            ),
+        );
+    let account = col()
+        .gap(10.0)
+        .child(
+            text(if s.username_label.is_empty() {
+                "当前未登录".to_string()
+            } else {
+                format!("当前账号 {}", s.username_label)
+            })
+            .font(body_style())
+            .color(k.c.text_weak),
+        )
+        .child(
+            row().child(
+                Button::new("退出登录")
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| start_logout(s))
+                    .build(k),
+            ),
+        );
     col()
         .w_full()
         .grow(1.0)
@@ -1103,124 +1602,78 @@ fn settings_view(s: &AppState, k: &Kit) -> El {
                 .scroll(ScrollSpec::default())
                 .child(
                     col()
-                        .gap(12.0)
-                        .padding(24.0)
-                        .child(text("设置").font(k.ty.body_medium).color(k.c.text_strong))
-                        .child(text("服务器").font(k.ty.small_medium).color(k.c.text_strong))
+                        .w_full()
+                        .items_center()
                         .child(
-                            TextInput::new(&s.server_edit)
-                                .label("服务器")
-                                .width(None)
-                                .on_edit(|s: &mut AppState| &mut s.server_edit)
-                                .build(k),
-                        )
-                        .child(
-                            row()
-                                .gap(8.0)
-                                .child(
-                                    Button::new("使用主站")
-                                        .variant(ButtonVariant::Neutral)
-                                        .on_press(|s: &mut AppState| {
-                                            s.server_edit = TextEdit::new(DEFAULT_SERVER);
-                                        })
-                                        .build(k),
-                                )
-                                .child(
-                                    Button::new("使用镜像")
-                                        .variant(ButtonVariant::Neutral)
-                                        .on_press(|s: &mut AppState| {
-                                            s.server_edit = TextEdit::new(MIRROR_SERVER);
-                                        })
-                                        .build(k),
-                                )
-                                .child(
-                                    Button::new("保存服务器")
-                                        .variant(ButtonVariant::Contrast)
-                                        .on_press(|s: &mut AppState| save_server(s))
-                                        .build(k),
-                                ),
-                        )
-                        .child(
-                            Switch::new(s.dark)
-                                .label("深色外观")
-                                .on_toggle_tx(|s: &mut AppState, tx: &mut Tx| {
-                                    s.dark = !s.dark;
-                                    tx.set_color_scheme(if s.dark { ColorScheme::Dark } else { ColorScheme::Light });
-                                })
-                                .build(k),
-                        )
-                        .child(text(format!("图片缓存 {usage} / {cap}")).font(k.ty.small).color(k.c.text_weak))
-                        .child(text("图片缓存上限（MB）").font(k.ty.small_medium).color(k.c.text_strong))
-                        .child(
-                            row()
-                                .gap(8.0)
-                                .items_center()
-                                .child(
-                                    TextInput::new(&s.image_max_edit)
-                                        .label("图片缓存上限")
-                                        .width(Some(120.0))
-                                        .on_edit(|s: &mut AppState| &mut s.image_max_edit)
-                                        .build(k),
-                                )
-                                .child(
-                                    Button::new("保存上限")
-                                        .variant(ButtonVariant::Neutral)
-                                        .on_press(|s: &mut AppState| save_image_max(s))
-                                        .build(k),
-                                ),
-                        )
-                        .child(
-                            row().child(
-                                Button::new("清除图片缓存")
-                                    .variant(ButtonVariant::Neutral)
-                                    .on_press(|s: &mut AppState| clear_images(s))
-                                    .build(k),
-                            ),
-                        )
-                        .child(text("预缓存最近文章和书签").font(k.ty.small_medium).color(k.c.text_strong))
-                        .child(
-                            TextInput::new(&s.precache_edit)
-                                .label("预缓存篇数")
-                                .width(Some(120.0))
-                                .on_edit(|s: &mut AppState| &mut s.precache_edit)
-                                .build(k),
-                        )
-                        .child(
-                            Switch::new(s.auto_precache)
-                                .label("同步时自动预缓存")
-                                .on_toggle(|s: &mut AppState| {
-                                    s.auto_precache = !s.auto_precache;
-                                    if !s.demo {
-                                        if let Ok(db) = Db::open(&s.home) {
-                                            let _ = db.set_meta("auto_precache", if s.auto_precache { "1" } else { "0" });
-                                        }
-                                    }
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            row().child(
-                                Button::new("立即预缓存")
-                                    .variant(ButtonVariant::Neutral)
-                                    .on_press(|s: &mut AppState| {
-                                        if let Ok(n) = s.precache_edit.text.trim().parse::<u32>() {
-                                            s.precache_n = n.clamp(1, 200);
-                                        }
-                                        start_sync(s, true);
-                                    })
-                                    .build(k),
-                            ),
-                        )
-                        .child(
-                            row().child(
-                                Button::new("退出登录")
-                                    .variant(ButtonVariant::Danger)
-                                    .on_press(|s: &mut AppState| start_logout(s))
-                                    .build(k),
-                            ),
+                            col()
+                                .w_full()
+                                .max_w(680.0)
+                                .gap(10.0)
+                                .padding(18.0)
+                                .child(settings_section(
+                                    s,
+                                    k,
+                                    "服务器连接",
+                                    "主站是 kfeed.vercel.app，镜像是 kufeed.pages.dev。保存后下次同步使用新地址。",
+                                    server,
+                                ))
+                                .child(settings_section(
+                                    s,
+                                    k,
+                                    "外观与主题",
+                                    "浅色和深色都会保持正文对比。也可以按 D 切换。",
+                                    appearance,
+                                ))
+                                .child(settings_section(
+                                    s,
+                                    k,
+                                    "离线与缓存管理",
+                                    "预缓存会把最近文章和书签的摘要、正文和配图放到本地。",
+                                    cache,
+                                ))
+                                .child(settings_section(
+                                    s,
+                                    k,
+                                    "账号",
+                                    "退出后仍可阅读已经缓存在这台电脑上的文章。",
+                                    account,
+                                )),
                         ),
                 ),
         )
+}
+
+fn shortcuts_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
+    let mut body = col().gap(16.0).w_full();
+    for (group, rows) in keys::SHORTCUT_GROUPS {
+        let mut section = col().gap(6.0).child(
+            text((*group).to_string())
+                .font(TextStyle::new(13.0, 650.0).lh(18.0))
+                .color(k.c.text_strong),
+        );
+        for (keys_label, action) in *rows {
+            section = section.child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .items_center()
+                    .child(el().w(168.0).child(keycap(keys_label, k)))
+                    .child(text((*action).to_string()).font(body_style()).color(k.c.text_weak)),
+            );
+        }
+        body = body.child(section);
+    }
+    let _ = s;
+    Dialog::new("shortcuts", "快捷键一览")
+        .description("输入框获得焦点时，单键快捷键不会触发。Esc 仍可关闭。")
+        .open(true)
+        .fit()
+        .width(560.0)
+        .body_padded(true)
+        .body_scrollable(true)
+        .on_close(|s: &mut AppState| s.shortcuts_open = false)
+        .child(body)
+        .build(k, overlays);
 }
 
 fn format_bytes(n: u64) -> String {
@@ -1272,8 +1725,32 @@ fn set_read_local(s: &mut AppState, id: &str, read: bool, how: &str) {
     }
 }
 
+fn action_id(s: &AppState) -> String {
+    if s.page == Page::Reader && !s.open_id.is_empty() {
+        return s.open_id.clone();
+    }
+    if !s.selected_id.is_empty() {
+        return s.selected_id.clone();
+    }
+    visible_ids(s).first().cloned().unwrap_or_default()
+}
+
+fn toggle_theme(s: &mut AppState, tx: &mut Tx) {
+    s.dark = !s.dark;
+    tx.set_color_scheme(if s.dark {
+        ColorScheme::Dark
+    } else {
+        ColorScheme::Light
+    });
+    if !s.demo {
+        if let Ok(db) = Db::open(&s.home) {
+            let _ = db.set_meta("dark", if s.dark { "1" } else { "0" });
+        }
+    }
+}
+
 fn toggle_read(s: &mut AppState) {
-    let id = s.open_id.clone();
+    let id = action_id(s);
     if id.is_empty() {
         return;
     }
@@ -1282,7 +1759,7 @@ fn toggle_read(s: &mut AppState) {
 }
 
 fn toggle_bookmark(s: &mut AppState) {
-    let id = s.open_id.clone();
+    let id = action_id(s);
     let Some(item) = s.items.iter().find(|it| it.id == id).cloned() else { return };
     let exists = s.todos.iter().any(|t| !t.deleted && (t.id == id || t.feed_id == id));
     if s.demo {
@@ -1558,6 +2035,8 @@ fn scene_feed(s: &mut AppState) {
     s.link = Link::Online;
     s.status = "演示数据".into();
     s.dark = false;
+    s.selected_id = s.items.first().map(|it| it.id.clone()).unwrap_or_default();
+    s.shortcuts_open = false;
 }
 
 fn scene_feed_dark(s: &mut AppState) {
@@ -1595,6 +2074,212 @@ fn scene_settings(s: &mut AppState) {
     s.image_usage = 128 * 1024 * 1024;
 }
 
+fn scene_shortcuts(s: &mut AppState) {
+    scene_feed(s);
+    s.shortcuts_open = true;
+}
+
+fn move_selection(s: &mut AppState, delta: i32) -> Option<String> {
+    let ids = if s.page == Page::Todo {
+        s.todos
+            .iter()
+            .filter(|t| !t.deleted)
+            .map(|t| if t.feed_id.is_empty() { t.id.clone() } else { t.feed_id.clone() })
+            .collect::<Vec<_>>()
+    } else {
+        visible_ids(s)
+    };
+    if ids.is_empty() {
+        return None;
+    }
+    let current = if s.page == Page::Reader {
+        s.open_id.clone()
+    } else {
+        s.selected_id.clone()
+    };
+    let index = ids.iter().position(|id| id == &current).unwrap_or(0) as i32;
+    let next = (index + delta).clamp(0, ids.len() as i32 - 1) as usize;
+    let id = ids[next].clone();
+    s.selected_id = id.clone();
+    Some(id)
+}
+
+fn open_original(s: &AppState) {
+    let id = action_id(s);
+    if let Some(item) = s.items.iter().find(|it| it.id == id) {
+        if !item.url.is_empty() {
+            open_external(&item.url);
+        }
+    }
+}
+
+/// Apply a shortcut to navigation state. Returns true when the command changed something
+/// or was explicitly consumed.
+pub(crate) fn apply_command(s: &mut AppState, command: Command) -> bool {
+    match command {
+        Command::Escape | Command::Back => {
+            if s.shortcuts_open {
+                s.shortcuts_open = false;
+                return true;
+            }
+            if s.page == Page::Feed && !s.search.text.is_empty() && command == Command::Escape {
+                s.search = TextEdit::default();
+                ensure_selection(s);
+                return true;
+            }
+            if s.page == Page::Reader {
+                persist_progress(s);
+                s.page = Page::Feed;
+                return true;
+            }
+            if s.page == Page::Topic {
+                s.page = Page::Topics;
+                return true;
+            }
+            false
+        }
+        Command::Next => move_selection(s, 1).is_some(),
+        Command::Prev => move_selection(s, -1).is_some(),
+        Command::Open => {
+            let id = action_id(s);
+            if id.is_empty() || s.page == Page::Reader {
+                return false;
+            }
+            s.open_id = id.clone();
+            s.selected_id = id.clone();
+            s.page = Page::Reader;
+            s.reader_tab = 0;
+            let unread = !s.read.get(&id).map(|r| r.read).unwrap_or(false);
+            if unread {
+                set_read_local(s, &id, true, "auto");
+            }
+            true
+        }
+        Command::OpenOriginal => {
+            open_original(s);
+            true
+        }
+        Command::ToggleRead => {
+            toggle_read(s);
+            true
+        }
+        Command::ToggleBookmark => {
+            toggle_bookmark(s);
+            true
+        }
+        Command::TabSummary => {
+            if s.page == Page::Reader {
+                s.reader_tab = 0;
+                true
+            } else {
+                false
+            }
+        }
+        Command::TabOriginal => {
+            if s.page == Page::Reader {
+                s.reader_tab = 1;
+                true
+            } else {
+                false
+            }
+        }
+        Command::TabToggle => {
+            if s.page == Page::Reader {
+                s.reader_tab = 1 - s.reader_tab.min(1);
+                true
+            } else {
+                false
+            }
+        }
+        Command::View(n) => {
+            if s.page == Page::Reader {
+                persist_progress(s);
+            }
+            s.shortcuts_open = false;
+            s.page = match n {
+                2 => Page::Topics,
+                3 => Page::Todo,
+                4 => Page::Settings,
+                _ => Page::Feed,
+            };
+            true
+        }
+        Command::FocusSearch => {
+            if s.page == Page::Reader {
+                persist_progress(s);
+            }
+            s.page = Page::Feed;
+            s.shortcuts_open = false;
+            true
+        }
+        Command::Sync => {
+            if s.demo {
+                s.status = "演示数据已是最新".into();
+            } else {
+                start_sync(s, true);
+            }
+            true
+        }
+        Command::ToggleTheme => {
+            s.dark = !s.dark;
+            if !s.demo {
+                if let Ok(db) = Db::open(&s.home) {
+                    let _ = db.set_meta("dark", if s.dark { "1" } else { "0" });
+                }
+            }
+            true
+        }
+        Command::ToggleShortcuts => {
+            s.shortcuts_open = !s.shortcuts_open;
+            true
+        }
+    }
+}
+
+fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let text_focused = tx.text_focused();
+    let Some(command) = keys::command_for(&ev.key, ev.mods, text_focused, s.page == Page::Reader) else {
+        return false;
+    };
+    if command == Command::Escape && text_focused {
+        tx.blur();
+        return true;
+    }
+    if !apply_command(s, command) {
+        return command == Command::Escape;
+    }
+    match command {
+        Command::Next | Command::Prev => {
+            if s.page == Page::Reader {
+                let id = s.selected_id.clone();
+                if !id.is_empty() && id != s.open_id {
+                    open_article(s, &id, tx);
+                }
+            } else if !s.selected_id.is_empty() {
+                tx.scroll_into_view(format!("feed-{}", s.selected_id));
+            }
+        }
+        Command::Open => {
+            let id = s.open_id.clone();
+            if !id.is_empty() {
+                open_article(s, &id, tx);
+            }
+        }
+        Command::FocusSearch => {
+            tx.focus_in("feed-search", "input", true);
+        }
+        Command::ToggleTheme => {
+            tx.set_color_scheme(if s.dark {
+                ColorScheme::Dark
+            } else {
+                ColorScheme::Light
+            });
+        }
+        _ => {}
+    }
+    true
+}
+
 pub fn run() {
     let spec = AppSpec {
         min_size: Some((980.0, 680.0)),
@@ -1607,7 +2292,9 @@ pub fn run() {
             ("offline", scene_offline),
             ("topics", scene_topics),
             ("settings", scene_settings),
+            ("shortcuts", scene_shortcuts),
         ],
+        on_key: Some(on_key),
         families: (
             "WenQuanYi Micro Hei, PingFang SC, Hiragino Sans GB, Microsoft YaHei UI, Microsoft YaHei, Noto Sans CJK SC, Noto Sans SC, Droid Sans Fallback, Inter",
             "ui-monospace",
@@ -1639,5 +2326,59 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("feed-scroll").is_some());
         assert!(rt.state.items.iter().any(|it| it.title.contains("国际象棋")));
+    }
+
+    #[test]
+    fn keyboard_navigation_moves_opens_and_returns() {
+        let mut state = boot();
+        scene_feed(&mut state);
+        let first = state.selected_id.clone();
+        assert!(!first.is_empty());
+        assert!(apply_command(&mut state, Command::Next));
+        assert_ne!(state.selected_id, first);
+        let second = state.selected_id.clone();
+        assert!(apply_command(&mut state, Command::Open));
+        assert_eq!(state.page, Page::Reader);
+        assert_eq!(state.open_id, second);
+        assert!(apply_command(&mut state, Command::TabOriginal));
+        assert_eq!(state.reader_tab, 1);
+        assert!(apply_command(&mut state, Command::Back));
+        assert_eq!(state.page, Page::Feed);
+        assert!(apply_command(&mut state, Command::View(2)));
+        assert_eq!(state.page, Page::Topics);
+        assert!(apply_command(&mut state, Command::View(4)));
+        assert_eq!(state.page, Page::Settings);
+        assert!(apply_command(&mut state, Command::ToggleShortcuts));
+        assert!(state.shortcuts_open);
+        assert!(apply_command(&mut state, Command::Escape));
+        assert!(!state.shortcuts_open);
+    }
+
+    #[test]
+    fn typing_focus_blocks_list_shortcuts() {
+        let mut state = boot();
+        scene_feed(&mut state);
+        let before = state.selected_id.clone();
+        let blocked = keys::command_for(&rune::Key::Text("j".into()), rune::Mods::NONE, true, false);
+        assert!(blocked.is_none());
+        assert_eq!(state.selected_id, before);
+        let allowed = keys::command_for(&rune::Key::Text("j".into()), rune::Mods::NONE, false, false);
+        assert_eq!(allowed, Some(Command::Next));
+        assert!(apply_command(&mut state, Command::Next));
+        assert_ne!(state.selected_id, before);
+    }
+
+    #[test]
+    fn mark_read_and_bookmark_follow_the_selected_article() {
+        let mut state = boot();
+        scene_feed(&mut state);
+        let id = state.selected_id.clone();
+        let was_read = state.read.get(&id).map(|r| r.read).unwrap_or(false);
+        assert!(apply_command(&mut state, Command::ToggleRead));
+        assert_eq!(state.read.get(&id).map(|r| r.read).unwrap_or(false), !was_read);
+        let before = state.todos.iter().filter(|t| !t.deleted).count();
+        assert!(apply_command(&mut state, Command::ToggleBookmark));
+        let after = state.todos.iter().filter(|t| !t.deleted).count();
+        assert_ne!(before, after);
     }
 }
