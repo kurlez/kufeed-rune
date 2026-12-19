@@ -334,7 +334,11 @@ fn load_disk_images(s: &mut AppState) {
     } else {
         visible_ids(s)
     };
+    let mut loaded = 0usize;
     for item in items.iter().filter(|it| wanted.iter().any(|id| id == &it.id) || it.id == s.open_id) {
+        if loaded >= 24 && item.id != s.open_id {
+            continue;
+        }
         let Some(path) = item.media_path() else { continue };
         let url = absolute_url(&s.server, path);
         let key = fnv_key(&url);
@@ -342,6 +346,7 @@ fn load_disk_images(s: &mut AppState) {
             if let Ok(bytes) = std::fs::read(file) {
                 let img = cache.load(bytes);
                 s.images.insert(url, img);
+                loaded += 1;
             }
         }
     }
@@ -1340,28 +1345,31 @@ impl FeedEntry {
     }
 }
 
+fn item_by_id<'a>(s: &'a AppState, id: &str) -> Option<&'a Item> {
+    s.items.iter().find(|it| it.id == id)
+}
+
 fn feed_entries(s: &AppState) -> Vec<FeedEntry> {
     let ids = visible_ids(s);
+    let by_id: HashMap<&str, &Item> = s.items.iter().map(|it| (it.id.as_str(), it)).collect();
+    let mut topic_members: HashMap<String, Vec<String>> = HashMap::new();
+    for id in &ids {
+        if let Some(item) = by_id.get(id.as_str()) {
+            if let Some(topic_id) = item.topic_ids.first() {
+                topic_members.entry(topic_id.clone()).or_default().push(id.clone());
+            }
+        }
+    }
     let mut out = Vec::new();
     let mut seen_topics = HashSet::new();
     for id in ids {
-        let Some(item) = s.items.iter().find(|it| it.id == id) else { continue };
+        let Some(item) = by_id.get(id.as_str()) else { continue };
         if let Some(topic_id) = item.topic_ids.first() {
-            let members: Vec<String> = visible_ids(s)
-                .into_iter()
-                .filter(|other| {
-                    s.items
-                        .iter()
-                        .find(|it| &it.id == other)
-                        .map(|it| it.topic_ids.iter().any(|t| t == topic_id))
-                        .unwrap_or(false)
-                })
-                .collect();
-            if members.len() >= 2 {
+            if topic_members.get(topic_id).map(|m| m.len()).unwrap_or(0) >= 2 {
                 if seen_topics.insert(topic_id.clone()) {
                     out.push(FeedEntry::Topic {
                         id: topic_id.clone(),
-                        items: members,
+                        items: topic_members.get(topic_id).cloned().unwrap_or_default(),
                     });
                 }
                 continue;
@@ -1374,10 +1382,7 @@ fn feed_entries(s: &AppState) -> Vec<FeedEntry> {
 
 fn feed_entry_row(s: &AppState, index: usize) -> El {
     match feed_entries(s).get(index) {
-        Some(FeedEntry::Item(id)) => {
-            let pos = visible_ids(s).iter().position(|x| x == id).unwrap_or(0);
-            feed_row(s, pos)
-        }
+        Some(FeedEntry::Item(id)) => feed_row_item(s, id),
         Some(FeedEntry::Topic { id, items }) => topic_feed_card(s, id, items),
         None => el().h(1.0),
     }
@@ -1513,13 +1518,9 @@ fn ensure_selection(s: &mut AppState) {
     s.selected_id = ids.first().cloned().unwrap_or_default();
 }
 
-fn feed_row(s: &AppState, index: usize) -> El {
+fn feed_row_item(s: &AppState, id: &str) -> El {
     let k = kit_of(s);
-    let ids = visible_ids(s);
-    let Some(id) = ids.get(index) else {
-        return el().h(1.0);
-    };
-    let Some(item) = s.items.iter().find(|it| &it.id == id) else {
+    let Some(item) = item_by_id(s, id) else {
         return el().h(1.0);
     };
     let read = s.read.get(&item.id).map(|r| r.read).unwrap_or(false);
@@ -4180,6 +4181,50 @@ pub fn run() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn large_feed_frame_finishes_quickly() {
+        let mut state = boot();
+        scene_feed(&mut state);
+        state.items.clear();
+        state.topics.clear();
+        state.read.clear();
+        state.hide_read = false;
+        state.filter = Filter::All;
+        for i in 0..1000 {
+            let topic = format!("topic-{}", i % 42);
+            state.items.push(Item {
+                id: format!("id{i:04}"),
+                date: "2026-12-18".into(),
+                title: format!("标题 {i}"),
+                source: "links".into(),
+                category: "文章".into(),
+                takeaway: "摘要".into(),
+                kind: "article".into(),
+                topic_ids: vec![topic.clone()],
+                ..Item::default()
+            });
+            if i < 42 {
+                state.topics.push(Topic {
+                    id: topic,
+                    title: format!("专题 {i}"),
+                    updated: "2026-12-18".into(),
+                    narrative: "综述".into(),
+                    items: Vec::new(),
+                });
+            }
+        }
+        state.selected_id = state.items[0].id.clone();
+        let start = std::time::Instant::now();
+        let entries = feed_entries(&state);
+        let built = start.elapsed();
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let framed = start.elapsed();
+        assert!(entries.len() > 10, "entries {}", entries.len());
+        assert!(built.as_millis() < 500, "feed_entries took {built:?}");
+        assert!(framed.as_secs() < 5, "first frame took {framed:?}");
+    }
 
     #[test]
     fn headless_feed_scene_builds_chinese_rows() {

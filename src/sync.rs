@@ -540,16 +540,10 @@ pub fn fetch_article(client: &mut Client, db: &Db, id: &str, image_max: u64) -> 
     }
 
     // Legacy mock / older servers still return Chinese aliases from /api/fulltext?id=.
-    if db
-        .load_documents()
-        .ok()
-        .map(|docs| {
-            !docs.contains_key(&(id.to_string(), "sum".into()))
-                && !docs.contains_key(&(id.to_string(), "full".into()))
-                && !docs.contains_key(&(id.to_string(), "web".into()))
-        })
-        .unwrap_or(true)
-    {
+    let missing = ["sum", "full", "web"]
+        .iter()
+        .all(|tab| db.document(id, tab).ok().flatten().is_none());
+    if missing {
         let path = format!("/api/fulltext?id={id}");
         if let Ok(resp) = client.call("GET", &path, None) {
             if resp.status < 400 {
@@ -559,12 +553,10 @@ pub fn fetch_article(client: &mut Client, db: &Db, id: &str, image_max: u64) -> 
         }
     }
 
-    if let Ok(docs) = db.load_documents() {
-        for tab in ["sum", "full", "web"] {
-            if let Some(body) = docs.get(&(id.to_string(), tab.into())) {
-                cache_reader_images(client, db, id, body, image_max, pub_index.as_ref(), &role);
-                cache_markdown_images(client, db, id, body, image_max);
-            }
+    for tab in ["sum", "full", "web"] {
+        if let Ok(Some(body)) = db.document(id, tab) {
+            cache_reader_images(client, db, id, &body, image_max, pub_index.as_ref(), &role);
+            cache_markdown_images(client, db, id, &body, image_max);
         }
     }
     Ok(())

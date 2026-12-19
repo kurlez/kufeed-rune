@@ -133,6 +133,7 @@ impl Db {
         restrict_file(&db_path);
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         let db = Self {
             conn,
             home: home.to_path_buf(),
@@ -147,27 +148,29 @@ impl Db {
             self.conn.execute_batch(SCHEMA)?;
             self.conn.pragma_update(None, "user_version", 1i64)?;
         }
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS reader_pos (
-                item_id TEXT NOT NULL,
-                tab TEXT NOT NULL,
-                y REAL NOT NULL,
-                PRIMARY KEY (item_id, tab)
-            );
-            CREATE TABLE IF NOT EXISTS image_index (
-                k TEXT PRIMARY KEY,
-                shard INTEGER NOT NULL,
-                offset INTEGER NOT NULL,
-                length INTEGER NOT NULL,
-                width REAL NOT NULL,
-                height REAL NOT NULL,
-                mime TEXT NOT NULL
-            );",
-        )?;
-        // Article scroll pixels must never be posted as video progress.
-        self.conn
-            .execute("DELETE FROM outbox WHERE kind='progress'", [])?;
-        self.conn.pragma_update(None, "user_version", 3i64)?;
+        if version < 3 {
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS reader_pos (
+                    item_id TEXT NOT NULL,
+                    tab TEXT NOT NULL,
+                    y REAL NOT NULL,
+                    PRIMARY KEY (item_id, tab)
+                );
+                CREATE TABLE IF NOT EXISTS image_index (
+                    k TEXT PRIMARY KEY,
+                    shard INTEGER NOT NULL,
+                    offset INTEGER NOT NULL,
+                    length INTEGER NOT NULL,
+                    width REAL NOT NULL,
+                    height REAL NOT NULL,
+                    mime TEXT NOT NULL
+                );",
+            )?;
+            // Article scroll pixels must never be posted as video progress.
+            self.conn
+                .execute("DELETE FROM outbox WHERE kind='progress'", [])?;
+            self.conn.pragma_update(None, "user_version", 3i64)?;
+        }
         Ok(())
     }
 
@@ -399,6 +402,17 @@ impl Db {
             params![item_id, tab, body, now_ms()],
         )?;
         Ok(())
+    }
+
+    pub fn document(&self, item_id: &str, tab: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT body FROM documents WHERE item_id=?1 AND tab=?2",
+                params![item_id, tab],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     pub fn load_documents(&self) -> Result<HashMap<(String, String), String>, StoreError> {
