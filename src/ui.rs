@@ -295,6 +295,25 @@ fn reload_db(s: &mut AppState, db: &Db) {
     }
 }
 
+fn load_app_icon(s: &mut AppState) {
+    let Some(cache) = s.cache.as_ref() else { return };
+    if s.images.contains_key(APP_ICON_KEY) {
+        return;
+    }
+    let img = cache.load(APP_ICON_PNG.to_vec());
+    s.images.insert(APP_ICON_KEY.into(), img);
+}
+
+fn app_icon_el(s: &AppState) -> El {
+    if let Some(img) = s.images.get(APP_ICON_KEY) {
+        el()
+            .size(22.0, 22.0)
+            .pixels_fit(img.pixels(), SurfaceFit::Fit)
+    } else {
+        el().size(22.0, 22.0)
+    }
+}
+
 fn setup(s: &mut AppState, waker: Waker) {
     s.math.set_waker(waker.clone());
     let cache = ImageCache::new(waker);
@@ -305,11 +324,13 @@ fn setup(s: &mut AppState, waker: Waker) {
         }
         s.images.insert("demo://poster/reader".into(), demo_cover(&cache, "reader"));
         s.cache = Some(cache);
+        load_app_icon(s);
         load_fixture_images(s);
         publish_images(s);
         return;
     }
     s.cache = Some(cache);
+    load_app_icon(s);
     load_disk_images(s);
     if s.signed_in {
         start_sync(s, false);
@@ -513,11 +534,8 @@ static ICON_SETTINGS: Icon = Icon {
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="2.1" stroke="currentColor"/><path d="M8 2.4V4M8 12V13.6M2.4 8H4M12 8H13.6M4.1 4.1L5.2 5.2M10.8 10.8L11.9 11.9M11.9 4.1L10.8 5.2M5.2 10.8L4.1 11.9" stroke="currentColor" stroke-linecap="round"/>"#,
 };
-static ICON_MARK: Icon = Icon {
-    name: "df-mark",
-    view: 16.0,
-    body: r##"<rect x="2" y="2" width="12" height="12" rx="3" fill="currentColor"/><path d="M5 8.2L7.1 10.2L11.2 5.8" stroke="#fffaf4" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"##,
-};
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon-64.png");
+const APP_ICON_KEY: &str = "app://icon";
 
 pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let k = kit_of(s);
@@ -591,7 +609,7 @@ fn sidebar(s: &AppState, k: &Kit) -> El {
                 .items_center()
                 .px(6.0)
                 .py(6.0)
-                .child(icon(&ICON_MARK, 22.0).color(k.c.text_accent))
+                .child(app_icon_el(s))
                 .child(
                     col()
                         .gap(1.0)
@@ -1124,7 +1142,7 @@ fn login_view(s: &AppState, k: &Kit) -> El {
                     row()
                         .gap(10.0)
                         .items_center()
-                        .child(icon(&ICON_MARK, 22.0).color(k.c.text_accent))
+                        .child(app_icon_el(s))
                         .child(text("每日推荐").font(TextStyle::new(20.0, 650.0).lh(26.0)).color(k.c.text_strong)),
                 )
                 .child(
@@ -4226,6 +4244,38 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+fn apply_windows_window_icon() {
+    #[cfg(windows)]
+    {
+        std::thread::spawn(|| {
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                FindWindowW, LoadIconW, SendMessageW, ICON_BIG, ICON_SMALL, WM_SETICON,
+            };
+            let title: Vec<u16> = OsStr::new("每日推荐").encode_wide().chain(Some(0)).collect();
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                unsafe {
+                    let hwnd: HWND = FindWindowW(std::ptr::null(), title.as_ptr());
+                    if hwnd.is_null() {
+                        continue;
+                    }
+                    let module = GetModuleHandleW(std::ptr::null());
+                    let icon = LoadIconW(module, 1 as *const u16);
+                    if !icon.is_null() {
+                        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
+                        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as isize);
+                    }
+                    break;
+                }
+            }
+        });
+    }
+}
+
 pub fn run() {
     let spec = AppSpec {
         min_size: Some((980.0, 680.0)),
@@ -4271,6 +4321,7 @@ pub fn run() {
         poll: Some(poll),
         ..AppSpec::new("每日推荐", (1180.0, 760.0), boot, view)
     };
+    apply_windows_window_icon();
     let app = App::new(spec).color_scheme(ColorScheme::System);
     let handle = app.handle();
     app.init(move || {
@@ -4285,6 +4336,12 @@ pub fn run() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn app_icon_png_is_embedded() {
+        assert!(APP_ICON_PNG.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert!(APP_ICON_PNG.len() > 200);
+    }
 
     #[test]
     fn large_feed_frame_finishes_quickly() {
