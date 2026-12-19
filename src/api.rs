@@ -228,8 +228,27 @@ pub struct RawResp {
     pub body: String,
     pub bytes: Vec<u8>,
     pub content_type: String,
+    pub etag: String,
+    pub last_modified: String,
 }
 
+fn shared_http() -> reqwest::blocking::Client {
+    static HTTP: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    HTTP.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(25))
+            .connect_timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::limited(8))
+            .user_agent("DailyFeed/0.1 (native desktop)")
+            .gzip(true)
+            .pool_max_idle_per_host(8)
+            .build()
+            .expect("http client")
+    })
+    .clone()
+}
+
+#[derive(Clone)]
 pub struct Client {
     pub base: String,
     http: reqwest::blocking::Client,
@@ -238,13 +257,7 @@ pub struct Client {
 
 impl Client {
     pub fn new(base: impl Into<String>, jar: CookieJar) -> Result<Self, ApiError> {
-        let http = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(25))
-            .connect_timeout(Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::limited(8))
-            .user_agent("DailyFeed/0.1 (native desktop)")
-            .build()
-            .map_err(|e| ApiError::Network(e.to_string()))?;
+        let http = shared_http();
         let mut base = base.into();
         while base.ends_with('/') {
             base.pop();
@@ -254,6 +267,17 @@ impl Client {
     }
 
     pub fn call(&mut self, method: &str, path_or_url: &str, body: Option<&[u8]>) -> Result<RawResp, ApiError> {
+        self.call_conditional(method, path_or_url, body, "", "")
+    }
+
+    pub fn call_conditional(
+        &mut self,
+        method: &str,
+        path_or_url: &str,
+        body: Option<&[u8]>,
+        etag: &str,
+        last_modified: &str,
+    ) -> Result<RawResp, ApiError> {
         let url = if path_or_url.starts_with("http://") || path_or_url.starts_with("https://") {
             path_or_url.to_string()
         } else if path_or_url.starts_with('/') {
@@ -272,6 +296,12 @@ impl Client {
         if !cookie.is_empty() {
             req = req.header("cookie", cookie);
         }
+        if !etag.is_empty() {
+            req = req.header("if-none-match", etag);
+        }
+        if !last_modified.is_empty() {
+            req = req.header("if-modified-since", last_modified);
+        }
         if let Some(body) = body {
             req = req
                 .header("content-type", "application/json; charset=utf-8")
@@ -282,6 +312,18 @@ impl Client {
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let last_modified = resp
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
@@ -304,6 +346,8 @@ impl Client {
             body,
             bytes,
             content_type,
+            etag,
+            last_modified,
         })
     }
 

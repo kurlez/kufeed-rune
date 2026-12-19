@@ -22,7 +22,7 @@
 - macOS：`~/Library/Application Support/每日推荐`
 - Windows：`%APPDATA%\每日推荐`
 - 其他系统：`$XDG_DATA_HOME/daily-feed` 或 `~/.local/share/daily-feed`
-- 可用环境变量 `DAILY_FEED_HOME` 覆盖
+- 可用 `--cache-dir <PATH>`、环境变量 `DAILY_FEED_CACHE_DIR`，或设置页里的缓存目录覆盖。优先级是命令行、环境变量、默认配置目录里的 `bootstrap.json`，最后才是上面的系统目录。`DAILY_FEED_HOME` 仍然可用，排在 `DAILY_FEED_CACHE_DIR` 之后。
 
 `feed.sqlite` 保存推荐、主题、摘要、全文、已读、阅读进度、书签，以及尚未提交的离线操作。图片缓存在 `images/`，默认上限 500 MB，按最近使用时间淘汰。
 

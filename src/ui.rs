@@ -19,8 +19,9 @@ use crate::demo;
 use crate::model::{Item, ProgressRec, ReadRec, TodoItem, Topic};
 use crate::people::PeopleDoc;
 use crate::paths::{
-    absolute_url, app_home, copy_to_clipboard, fnv_key, headless_capture, migrate_legacy_default_server,
-    now_ms, open_external, DEFAULT_IMAGE_MAX, DEFAULT_PRECACHE, DEFAULT_SERVER, MIRROR_SERVER,
+    absolute_url, app_home, cache_dir_overridden, copy_cache_if_empty, copy_to_clipboard, default_home,
+    fnv_key, headless_capture, migrate_legacy_default_server, now_ms, open_external, prepare_cache_dir,
+    write_bootstrap_cache_dir, DEFAULT_IMAGE_MAX, DEFAULT_PRECACHE, DEFAULT_SERVER, MIRROR_SERVER,
 };
 use crate::store::{draft_from_item, Db};
 use crate::sync;
@@ -83,6 +84,7 @@ pub struct AppState {
     server_edit: TextEdit,
     precache_edit: TextEdit,
     image_max_edit: TextEdit,
+    cache_edit: TextEdit,
     math: math::Client,
     items: Vec<Item>,
     topics: Vec<Topic>,
@@ -148,6 +150,7 @@ impl AppState {
             server_edit: TextEdit::new(DEFAULT_SERVER),
             precache_edit: TextEdit::new("30"),
             image_max_edit: TextEdit::new("500"),
+            cache_edit: TextEdit::new(""),
             math: math::Client::default(),
             items: Vec::new(),
             topics: Vec::new(),
@@ -200,6 +203,7 @@ pub fn boot() -> AppState {
         return s;
     }
     s.home = app_home();
+    s.cache_edit = TextEdit::new(s.home.to_string_lossy().to_string());
     if let Ok(db) = Db::open(&s.home) {
         s.reader_font = db.meta("reader_font").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(1);
         s.reader_theme = db.meta("reader_theme").ok().flatten().unwrap_or_else(|| "paper".into());
@@ -273,11 +277,15 @@ fn load_demo(s: &mut AppState) {
 }
 
 fn reload_db(s: &mut AppState, db: &Db) {
-    s.items = db.load_items().unwrap_or_default();
+    s.items = db.load_feed_cards().unwrap_or_default();
     s.topics = db.load_topics().unwrap_or_default();
     s.read = db.load_read().unwrap_or_default();
     s.todos = db.load_todos().unwrap_or_default();
-    s.docs = db.load_documents().unwrap_or_default();
+    s.docs = if s.open_id.is_empty() {
+        HashMap::new()
+    } else {
+        db.load_documents_for(&s.open_id).unwrap_or_default()
+    };
     s.image_usage = db.image_usage().unwrap_or(0);
     s.progress = db.load_progress().unwrap_or_default();
     if let Ok(Some(raw)) = db.meta("people_json") {
@@ -2204,7 +2212,7 @@ fn toc_panel(s: &AppState, k: &Kit, body: &str) -> El {
     if !s.toc_open {
         return el().h(0.0);
     }
-    let doc = crate::html::parse_html(body);
+    let doc = crate::html::parse_html_cached(&format!("{}:toc", s.open_id), body);
     let jumps = crate::html::heading_offsets_with_images(&doc, reader_px(s), reader_chrome_h(s), |key| {
         s.image_dims.get(key).copied()
     });
@@ -2510,7 +2518,7 @@ fn reader_body(s: &AppState, k: &Kit, body: &str, tab_key: &str) -> El {
     if crate::html::looks_like_html(body) {
         let mut html;
         if let Some(item) = s.items.iter().find(|it| it.id == s.open_id) {
-            let mut doc = crate::html::parse_html(body);
+            let mut doc = crate::html::parse_html_cached(&format!("{}:{}:{}", s.open_id, tab_key, fnv_key(body)), body);
             crate::html::strip_duplicate_title(&mut doc, &item.title);
             html = crate::html::html_to_markdown(body);
             if let Some(first) = doc.blocks.first() {
@@ -2528,7 +2536,7 @@ fn reader_body(s: &AppState, k: &Kit, body: &str, tab_key: &str) -> El {
             html = crate::html::html_to_markdown(body);
         }
         let _ = tab_key;
-        let mut doc = crate::html::parse_html(body);
+        let mut doc = crate::html::parse_html_cached(&format!("{}:{}:{}", s.open_id, tab_key, fnv_key(body)), body);
         if let Some(item) = s.items.iter().find(|it| it.id == s.open_id) {
             crate::html::strip_duplicate_title(&mut doc, &item.title);
         }
@@ -3007,6 +3015,49 @@ fn settings_view(s: &AppState, k: &Kit) -> El {
             .on_toggle_tx(|s: &mut AppState, tx: &mut Tx| toggle_theme(s, tx))
             .build(k),
     );
+    let cache_dir = col()
+        .gap(10.0)
+        .child(
+            text(format!("当前缓存目录 {}", s.home.display()))
+                .font(body_style())
+                .color(k.c.text_weak)
+                .wrap(),
+        )
+        .child(
+            text(if cache_dir_overridden() {
+                "当前路径由 --cache-dir 或环境变量指定，设置里的切换会在去掉覆盖后生效。"
+            } else {
+                "切换后会写入默认配置目录的 bootstrap.json，下次启动自动打开。"
+            })
+            .font(meta_style())
+            .color(k.c.text_muted)
+            .wrap(),
+        )
+        .child(
+            TextInput::new(&s.cache_edit)
+                .label("缓存目录")
+                .width(Some(420.0))
+                .on_edit(|s: &mut AppState| &mut s.cache_edit)
+                .build(k),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("应用并切换")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| apply_cache_dir(s, false))
+                        .build(k),
+                )
+                .child(
+                    Button::new("恢复默认")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| apply_cache_dir(s, true))
+                        .build(k),
+                ),
+        );
     let cache = col()
         .gap(10.0)
         .child(text(format!("图片缓存 {usage} / {cap}")).font(body_style()).color(k.c.text_weak))
@@ -3143,6 +3194,13 @@ fn settings_view(s: &AppState, k: &Kit) -> El {
                                 .child(settings_section(
                                     s,
                                     k,
+                                    "缓存目录",
+                                    "数据库、登录会话和图片都放在这个目录。目标目录为空时会复制现有缓存。",
+                                    cache_dir,
+                                ))
+                                .child(settings_section(
+                                    s,
+                                    k,
                                     "离线与缓存管理",
                                     "预缓存会把最近文章和书签的摘要、正文和配图放到本地。",
                                     cache,
@@ -3210,12 +3268,16 @@ fn open_article(s: &mut AppState, id: &str, tx: &mut Tx) {
     s.comments_open = false;
     s.toc_open = false;
     if let Ok(db) = Db::open(&s.home) {
+        if let Ok(docs) = db.load_documents_for(id) {
+            s.docs.extend(docs);
+        }
         let tab = reader_tab_keys(s).first().cloned().unwrap_or_else(|| "sum".into());
         if let Ok(Some(y)) = db.reader_pos(id, &tab) {
             s.restore_y = Some(y);
             tx.scroll_to_y("reader-scroll", y);
         }
     }
+    load_disk_images(s);
     if !s.demo {
         fetch_open_article(s);
     }
@@ -3360,6 +3422,44 @@ fn persist_progress(s: &mut AppState) {
     if let Ok(db) = Db::open(&s.home) {
         let _ = db.set_reader_pos(&s.open_id, &tab, s.scroll_y);
     }
+}
+
+fn apply_cache_dir(s: &mut AppState, restore_default: bool) {
+    let target = if restore_default {
+        default_home()
+    } else {
+        PathBuf::from(s.cache_edit.text.trim())
+    };
+    let prepared = match prepare_cache_dir(&target) {
+        Ok(path) => path,
+        Err(err) => {
+            s.toast = err;
+            s.toast_until = now_ms() + 4000;
+            return;
+        }
+    };
+    if let Err(err) = copy_cache_if_empty(&s.home, &prepared) {
+        s.toast = format!("复制缓存失败：{err}");
+        s.toast_until = now_ms() + 4000;
+        return;
+    }
+    let persist = if restore_default || prepared == default_home() {
+        write_bootstrap_cache_dir(None)
+    } else {
+        write_bootstrap_cache_dir(Some(&prepared))
+    };
+    if let Err(err) = persist {
+        s.toast = format!("无法保存缓存目录：{err}");
+        s.toast_until = now_ms() + 4000;
+        return;
+    }
+    s.home = if cache_dir_overridden() { app_home() } else { prepared };
+    s.cache_edit = TextEdit::new(s.home.to_string_lossy().to_string());
+    if let Ok(db) = Db::open(&s.home) {
+        reload_db(s, &db);
+    }
+    s.toast = format!("已切换缓存目录 {}", s.home.display());
+    s.toast_until = now_ms() + 4000;
 }
 
 fn save_server(s: &mut AppState) {
@@ -3516,7 +3616,9 @@ fn start_sync(s: &mut AppState, precache_now: bool) {
                 }
                 Ok(out) => {
                     s.link = if out.online { Link::Online } else { Link::Offline };
-                    s.status = out.message;
+                    s.status = out.message.clone();
+                    s.toast = out.message;
+                    s.toast_until = now_ms() + 4000;
                     if let Some(account) = out.account {
                         s.username_label = account.username;
                         s.signed_in = true;
@@ -3552,7 +3654,9 @@ fn fetch_open_article(s: &mut AppState) {
         })();
         handle.update(move |s, _| {
             if let Ok(db) = Db::open(&s.home) {
-                s.docs = db.load_documents().unwrap_or_default();
+                if let Ok(docs) = db.load_documents_for(&s.open_id) {
+                    s.docs.extend(docs);
+                }
                 load_disk_images(s);
             }
             if result.is_err() {

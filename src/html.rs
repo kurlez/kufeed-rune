@@ -141,6 +141,31 @@ pub fn looks_like_html(body: &str) -> bool {
     t.starts_with('<') && t.contains('>')
 }
 
+pub fn parse_html_cached(key: &str, html: &str) -> HtmlDoc {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<(VecDeque<String>, HashMap<String, HtmlDoc>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((VecDeque::new(), HashMap::new())));
+    if let Ok(guard) = cache.lock() {
+        if let Some(doc) = guard.1.get(key) {
+            return doc.clone();
+        }
+    }
+    let doc = parse_html(html);
+    if let Ok(mut guard) = cache.lock() {
+        if !guard.1.contains_key(key) {
+            guard.0.push_back(key.to_string());
+            guard.1.insert(key.to_string(), doc.clone());
+            while guard.0.len() > 32 {
+                if let Some(old) = guard.0.pop_front() {
+                    guard.1.remove(&old);
+                }
+            }
+        }
+    }
+    doc
+}
+
 pub fn parse_html(html: &str) -> HtmlDoc {
     let wrapped = if html.to_lowercase().contains("<html") {
         html.to_string()

@@ -29,6 +29,20 @@ pub struct Db {
     pub home: PathBuf,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SyncMeta {
+    pub etag: String,
+    pub last_modified: String,
+    pub body_hash: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FeedDelta {
+    pub added: usize,
+    pub updated: usize,
+    pub skipped: usize,
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     k TEXT PRIMARY KEY,
@@ -132,6 +146,10 @@ impl Db {
         let conn = Connection::open(&db_path)?;
         restrict_file(&db_path);
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "mmap_size", 67_108_864i64)?;
+        conn.pragma_update(None, "cache_size", -16_000i64)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         let db = Self {
@@ -147,6 +165,17 @@ impl Db {
         if version == 0 {
             self.conn.execute_batch(SCHEMA)?;
             self.conn.pragma_update(None, "user_version", 1i64)?;
+        }
+        if version < 5 {
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sync_meta (
+                    endpoint TEXT PRIMARY KEY,
+                    etag TEXT NOT NULL DEFAULT '',
+                    last_modified TEXT NOT NULL DEFAULT '',
+                    body_hash TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );",
+            )?;
         }
         if version < 3 {
             self.conn.execute_batch(
@@ -171,7 +200,195 @@ impl Db {
                 .execute("DELETE FROM outbox WHERE kind='progress'", [])?;
             self.conn.pragma_update(None, "user_version", 3i64)?;
         }
+        if version < 4 {
+            self.conn.pragma_update(None, "user_version", 4i64)?;
+        }
+        if version < 5 {
+            self.conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_items_date ON items(date DESC, id DESC);
+                 CREATE INDEX IF NOT EXISTS idx_documents_item ON documents(item_id, tab);
+                 CREATE INDEX IF NOT EXISTS idx_sync_meta_endpoint ON sync_meta(endpoint, body_hash);",
+            )?;
+            self.conn.pragma_update(None, "user_version", 5i64)?;
+        }
         Ok(())
+    }
+
+    pub fn sync_meta(&self, endpoint: &str) -> Result<Option<SyncMeta>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT etag, last_modified, body_hash FROM sync_meta WHERE endpoint=?1",
+                [endpoint],
+                |r| {
+                    Ok(SyncMeta {
+                        etag: r.get(0)?,
+                        last_modified: r.get(1)?,
+                        body_hash: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn set_sync_meta(&self, endpoint: &str, meta: &SyncMeta) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO sync_meta(endpoint, etag, last_modified, body_hash, updated_at)
+             VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(endpoint) DO UPDATE SET
+               etag=excluded.etag, last_modified=excluded.last_modified,
+               body_hash=excluded.body_hash, updated_at=excluded.updated_at",
+            params![endpoint, meta.etag, meta.last_modified, meta.body_hash, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_documents_for(&self, item_id: &str) -> Result<HashMap<(String, String), String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT item_id, tab, body FROM documents WHERE item_id=?1")?;
+        let rows = stmt.query_map([item_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, tab, body) = row?;
+            out.insert((id, crate::model::canon_tab(&tab)), body);
+        }
+        Ok(out)
+    }
+
+    pub fn has_image(&self, key: &str) -> Result<bool, StoreError> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row("SELECT bytes FROM images WHERE key=?1", [key], |r| r.get(0))
+            .optional()?;
+        Ok(exists.is_some() && self.image_path(key).exists())
+    }
+
+    pub fn upsert_feed_incremental(&self, feed: &ParsedFeed) -> Result<FeedDelta, StoreError> {
+        let mut delta = FeedDelta::default();
+        let tx = self.conn.unchecked_transaction()?;
+        let mut keep = std::collections::HashSet::new();
+        for it in &feed.items {
+            keep.insert(it.id.clone());
+            let prev: Option<String> = tx
+                .query_row("SELECT raw_json FROM items WHERE id=?1", [&it.id], |r| r.get(0))
+                .optional()?;
+            match prev {
+                None => delta.added += 1,
+                Some(raw) if raw == it.raw => {
+                    delta.skipped += 1;
+                    continue;
+                }
+                Some(_) => delta.updated += 1,
+            }
+            tx.execute(
+                "INSERT INTO items(id, date, title, author, source, category, takeaway, url, wiki_url, image, image_kind, image_source, poster, kind, scope, access, restricted, themes, tags, topic_ids, search_text, raw_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
+                 ON CONFLICT(id) DO UPDATE SET
+                   date=excluded.date, title=excluded.title, author=excluded.author, source=excluded.source,
+                   category=excluded.category, takeaway=excluded.takeaway, url=excluded.url, wiki_url=excluded.wiki_url,
+                   image=excluded.image, image_kind=excluded.image_kind, image_source=excluded.image_source,
+                   poster=excluded.poster, kind=excluded.kind, scope=excluded.scope, access=excluded.access,
+                   restricted=excluded.restricted, themes=excluded.themes, tags=excluded.tags,
+                   topic_ids=excluded.topic_ids, search_text=excluded.search_text, raw_json=excluded.raw_json",
+                params![
+                    it.id, it.date, it.title, it.author, it.source, it.category, it.takeaway, it.url, it.wiki_url,
+                    it.image, it.image_kind, it.image_source, it.poster, it.kind, it.scope, it.access,
+                    it.restricted as i64,
+                    serde_json::to_string(&it.themes).unwrap_or_else(|_| "[]".into()),
+                    serde_json::to_string(&it.tags).unwrap_or_else(|_| "[]".into()),
+                    serde_json::to_string(&it.topic_ids).unwrap_or_else(|_| "[]".into()),
+                    it.search_blob(),
+                    it.raw,
+                ],
+            )?;
+        }
+        if !feed.items.is_empty() || !feed.updated.is_empty() {
+            let mut stmt = tx.prepare("SELECT id FROM items")?;
+            let ids = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for id in ids {
+                if !keep.contains(&id) {
+                    tx.execute("DELETE FROM items WHERE id=?1", [&id])?;
+                    tx.execute("DELETE FROM documents WHERE item_id=?1", [&id])?;
+                    delta.updated += 1;
+                }
+            }
+        }
+        if !feed.topics.is_empty() {
+            let mut topic_keep = std::collections::HashSet::new();
+            for (ti, topic) in feed.topics.iter().enumerate() {
+                topic_keep.insert(topic.id.clone());
+                let prev: Option<(String, String, String)> = tx
+                    .query_row(
+                        "SELECT title, updated, narrative FROM topics WHERE id=?1",
+                        [&topic.id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let same = prev.as_ref().is_some_and(|(t, u, n)| {
+                    t == &topic.title && u == &topic.updated && n == &topic.narrative
+                });
+                if same {
+                    delta.skipped += 1;
+                } else {
+                    if prev.is_some() {
+                        delta.updated += 1;
+                    } else {
+                        delta.added += 1;
+                    }
+                    tx.execute(
+                        "INSERT INTO topics(id, title, updated, narrative) VALUES(?1,?2,?3,?4)
+                         ON CONFLICT(id) DO UPDATE SET title=excluded.title, updated=excluded.updated, narrative=excluded.narrative",
+                        params![topic.id, topic.title, topic.updated, topic.narrative],
+                    )?;
+                }
+                let mut stmt = tx.prepare(
+                    "SELECT item_id FROM topic_items WHERE topic_id=?1 ORDER BY pos, item_id",
+                )?;
+                let prev_items = stmt
+                    .query_map([&topic.id], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                if prev_items != topic.items {
+                    tx.execute("DELETE FROM topic_items WHERE topic_id=?1", [&topic.id])?;
+                    for (pos, item_id) in topic.items.iter().enumerate() {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO topic_items(topic_id, item_id, pos) VALUES(?1,?2,?3)",
+                            params![topic.id, item_id, pos as i64 + ti as i64 * 1000],
+                        )?;
+                    }
+                }
+            }
+            let mut stmt = tx.prepare("SELECT id FROM topics")?;
+            let ids = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for id in ids {
+                if !topic_keep.contains(&id) {
+                    tx.execute("DELETE FROM topic_items WHERE topic_id=?1", [&id])?;
+                    tx.execute("DELETE FROM topics WHERE id=?1", [&id])?;
+                }
+            }
+        }
+        if !feed.updated.is_empty() {
+            let prev: Option<String> = tx
+                .query_row("SELECT v FROM meta WHERE k='feed_updated'", [], |r| r.get(0))
+                .optional()?;
+            if prev.as_deref() != Some(feed.updated.as_str()) {
+                tx.execute(
+                    "INSERT INTO meta(k, v) VALUES('feed_updated', ?1) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                    [&feed.updated],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(delta)
     }
 
     pub fn user_version(&self) -> Result<i64, StoreError> {
@@ -247,6 +464,47 @@ impl Db {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn load_feed_cards(&self) -> Result<Vec<Item>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, date, title, author, source, category, takeaway, url, wiki_url, image, image_kind, image_source, poster, kind, scope, access, restricted, themes, tags, topic_ids
+             FROM items ORDER BY date DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let themes: String = r.get(17)?;
+            let tags: String = r.get(18)?;
+            let topic_ids: String = r.get(19)?;
+            Ok(Item {
+                id: r.get(0)?,
+                date: r.get(1)?,
+                title: r.get(2)?,
+                author: r.get(3)?,
+                source: r.get(4)?,
+                category: r.get(5)?,
+                takeaway: r.get(6)?,
+                url: r.get(7)?,
+                wiki_url: r.get(8)?,
+                image: r.get(9)?,
+                image_kind: r.get(10)?,
+                image_source: r.get(11)?,
+                poster: r.get(12)?,
+                kind: r.get(13)?,
+                scope: r.get(14)?,
+                access: r.get(15)?,
+                restricted: r.get::<_, i64>(16)? != 0,
+                themes: serde_json::from_str(&themes).unwrap_or_default(),
+                tags: serde_json::from_str(&tags).unwrap_or_default(),
+                topic_ids: serde_json::from_str(&topic_ids).unwrap_or_default(),
+                raw: String::new(),
+                ..Item::default()
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn load_items(&self) -> Result<Vec<Item>, StoreError> {
@@ -395,7 +653,37 @@ impl Db {
         Ok(ids)
     }
 
+    pub fn put_documents(&self, rows: &[(String, String, String)]) -> Result<usize, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut wrote = 0;
+        for (item_id, tab, body) in rows {
+            let prev: Option<String> = tx
+                .query_row(
+                    "SELECT body FROM documents WHERE item_id=?1 AND tab=?2",
+                    params![item_id, tab],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if prev.as_deref() == Some(body.as_str()) {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO documents(item_id, tab, body, fetched_at) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(item_id, tab) DO UPDATE SET body=excluded.body, fetched_at=excluded.fetched_at",
+                params![item_id, tab, body, now_ms()],
+            )?;
+            wrote += 1;
+        }
+        tx.commit()?;
+        Ok(wrote)
+    }
+
     pub fn put_document(&self, item_id: &str, tab: &str, body: &str) -> Result<(), StoreError> {
+        if let Ok(Some(prev)) = self.document(item_id, tab) {
+            if prev == body {
+                return Ok(());
+            }
+        }
         self.conn.execute(
             "INSERT INTO documents(item_id, tab, body, fetched_at) VALUES(?1,?2,?3,?4)
              ON CONFLICT(item_id, tab) DO UPDATE SET body=excluded.body, fetched_at=excluded.fetched_at",
@@ -891,11 +1179,11 @@ mod tests {
     fn schema_roundtrip_and_chinese_search() {
         let home = tmp();
         let db = Db::open(&home).unwrap();
-        assert_eq!(db.user_version().unwrap(), 3);
+        assert_eq!(db.user_version().unwrap(), 5);
         let feed = parse_feed(include_str!("../fixtures/sample_items.json")).unwrap();
         db.replace_feed(&feed).unwrap();
         let again = Db::open(&home).unwrap();
-        assert_eq!(again.user_version().unwrap(), 3);
+        assert_eq!(again.user_version().unwrap(), 5);
         let items = again.load_items().unwrap();
         assert_eq!(items.len(), 3);
         assert_eq!(items.iter().find(|i| i.id == "a8b2f6f851").unwrap().restricted, true);

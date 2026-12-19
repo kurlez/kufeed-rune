@@ -2,13 +2,32 @@ name: windows
 
 on:
   push:
-    branches: [main, "cursor/**"]
+    branches: [main]
+  pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  linux-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux libraries
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libxkbcommon0 libwayland-client0
+      - name: Check, build, test
+        run: |
+          cargo check --tests
+          cargo build
+          cargo test
+
   windows:
     runs-on: windows-latest
     steps:
@@ -16,6 +35,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test --target x86_64-pc-windows-msvc
       - name: Build

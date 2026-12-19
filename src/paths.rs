@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 #[cfg(windows)]
 use std::collections::HashSet;
-#[cfg(windows)]
-use std::sync::{Mutex, OnceLock};
+
+static CLI_CACHE_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
 pub const DEFAULT_SERVER: &str = "https://kufeed.app";
 pub const LEGACY_DEFAULT_SERVER: &str = "https://kfeed.vercel.app";
@@ -21,13 +22,162 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-pub fn app_home() -> PathBuf {
-    if let Ok(p) = std::env::var("DAILY_FEED_HOME") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
+pub fn set_cli_cache_dir(path: Option<PathBuf>) {
+    let slot = CLI_CACHE_DIR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = path;
+    }
+}
+
+pub fn cli_cache_dir() -> Option<PathBuf> {
+    CLI_CACHE_DIR
+        .get()
+        .and_then(|slot| slot.lock().ok().and_then(|g| g.clone()))
+}
+
+pub fn default_home() -> PathBuf {
+    default_home_inner()
+}
+
+pub fn bootstrap_path() -> PathBuf {
+    default_home().join("bootstrap.json")
+}
+
+pub fn read_bootstrap_cache_dir() -> Option<PathBuf> {
+    read_bootstrap_cache_dir_at(&bootstrap_path())
+}
+
+pub fn read_bootstrap_cache_dir_at(path: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let dir = v.get("cache_dir")?.as_str()?.trim();
+    if dir.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(dir))
+    }
+}
+
+pub fn write_bootstrap_cache_dir(dir: Option<&Path>) -> Result<(), String> {
+    write_bootstrap_cache_dir_at(&bootstrap_path(), dir)
+}
+
+pub fn write_bootstrap_cache_dir_at(path: &Path, dir: Option<&Path>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let body = match dir {
+        Some(dir) => serde_json::json!({ "cache_dir": dir.to_string_lossy() }).to_string(),
+        None => serde_json::json!({ "cache_dir": "" }).to_string(),
+    };
+    std::fs::write(path, body).map_err(|e| e.to_string())?;
+    restrict_file(path);
+    Ok(())
+}
+
+pub struct CacheDirChoice {
+    pub cli: Option<PathBuf>,
+    pub env_cache: Option<PathBuf>,
+    pub env_home: Option<PathBuf>,
+    pub bootstrap: Option<PathBuf>,
+    pub default: PathBuf,
+}
+
+pub fn resolve_cache_dir(choice: &CacheDirChoice) -> PathBuf {
+    for candidate in [
+        choice.cli.as_ref(),
+        choice.env_cache.as_ref(),
+        choice.env_home.as_ref(),
+        choice.bootstrap.as_ref(),
+    ] {
+        if let Some(path) = candidate {
+            if !path.as_os_str().is_empty() {
+                return path.clone();
+            }
         }
     }
-    default_home()
+    choice.default.clone()
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var(name).ok().and_then(|p| {
+        let t = p.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(t))
+        }
+    })
+}
+
+pub fn cache_dir_overridden() -> bool {
+    cli_cache_dir().is_some() || env_path("DAILY_FEED_CACHE_DIR").is_some() || env_path("DAILY_FEED_HOME").is_some()
+}
+
+pub fn app_home() -> PathBuf {
+    resolve_cache_dir(&CacheDirChoice {
+        cli: cli_cache_dir(),
+        env_cache: env_path("DAILY_FEED_CACHE_DIR"),
+        env_home: env_path("DAILY_FEED_HOME"),
+        bootstrap: read_bootstrap_cache_dir(),
+        default: default_home(),
+    })
+}
+
+pub fn prepare_cache_dir(path: &Path) -> Result<PathBuf, String> {
+    let trimmed = path.to_string_lossy();
+    if trimmed.trim().is_empty() {
+        return Err("缓存目录不能为空".into());
+    }
+    std::fs::create_dir_all(path).map_err(|e| format!("无法创建缓存目录：{e}"))?;
+    if !path.is_dir() {
+        return Err("缓存路径不是目录".into());
+    }
+    let probe = path.join(".daily-feed-write-test");
+    std::fs::write(&probe, b"ok").map_err(|e| format!("缓存目录不可写：{e}"))?;
+    let _ = std::fs::remove_file(&probe);
+    restrict_dir(path);
+    Ok(path.to_path_buf())
+}
+
+pub fn copy_cache_if_empty(from: &Path, to: &Path) -> Result<bool, String> {
+    if from == to {
+        return Ok(false);
+    }
+    if to.join("feed.sqlite").exists() {
+        return Ok(false);
+    }
+    if !from.join("feed.sqlite").exists() && !from.join("session.cookies.json").exists() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    for name in ["feed.sqlite", "feed.sqlite-wal", "feed.sqlite-shm", "session.cookies.json"] {
+        let src = from.join(name);
+        if src.exists() {
+            std::fs::copy(&src, to.join(name)).map_err(|e| e.to_string())?;
+        }
+    }
+    for name in ["images", "reader-cache"] {
+        let src = from.join(name);
+        if src.is_dir() {
+            copy_dir(&src, &to.join(name))?;
+        }
+    }
+    Ok(true)
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(from).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let dest = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &dest)?;
+        } else {
+            std::fs::copy(entry.path(), dest).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn home_dir() -> PathBuf {
@@ -38,12 +188,12 @@ fn home_dir() -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-fn default_home() -> PathBuf {
+fn default_home_inner() -> PathBuf {
     home_dir().join("Library/Application Support/每日推荐")
 }
 
 #[cfg(target_os = "windows")]
-fn default_home() -> PathBuf {
+fn default_home_inner() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(home_dir)
@@ -51,7 +201,7 @@ fn default_home() -> PathBuf {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn default_home() -> PathBuf {
+fn default_home_inner() -> PathBuf {
     if let Ok(p) = std::env::var("XDG_DATA_HOME") {
         if !p.trim().is_empty() {
             return PathBuf::from(p).join("daily-feed");
@@ -271,6 +421,46 @@ mod tests {
             migrate_legacy_default_server("  https://kfeed.vercel.app/  ").as_deref(),
             Some(DEFAULT_SERVER)
         );
+    }
+
+    #[test]
+    fn cache_dir_precedence_is_cli_then_env_then_bootstrap() {
+        let choice = CacheDirChoice {
+            cli: Some(PathBuf::from("/cli")),
+            env_cache: Some(PathBuf::from("/env-cache")),
+            env_home: Some(PathBuf::from("/env-home")),
+            bootstrap: Some(PathBuf::from("/boot")),
+            default: PathBuf::from("/default"),
+        };
+        assert_eq!(resolve_cache_dir(&choice), PathBuf::from("/cli"));
+        let choice = CacheDirChoice { cli: None, ..choice };
+        assert_eq!(resolve_cache_dir(&choice), PathBuf::from("/env-cache"));
+        let choice = CacheDirChoice { env_cache: None, ..choice };
+        assert_eq!(resolve_cache_dir(&choice), PathBuf::from("/env-home"));
+        let choice = CacheDirChoice { env_home: None, ..choice };
+        assert_eq!(resolve_cache_dir(&choice), PathBuf::from("/boot"));
+        let choice = CacheDirChoice { bootstrap: None, ..choice };
+        assert_eq!(resolve_cache_dir(&choice), PathBuf::from("/default"));
+    }
+
+    #[test]
+    fn bootstrap_roundtrip_and_empty_target_copy() {
+        let root = std::env::temp_dir().join(format!("df-boot-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&root);
+        let boot = root.join("bootstrap.json");
+        let custom = root.join("custom");
+        write_bootstrap_cache_dir_at(&boot, Some(&custom)).unwrap();
+        assert_eq!(read_bootstrap_cache_dir_at(&boot).as_deref(), Some(custom.as_path()));
+        let from = root.join("from");
+        std::fs::create_dir_all(from.join("images")).unwrap();
+        std::fs::write(from.join("feed.sqlite"), b"db").unwrap();
+        std::fs::write(from.join("session.cookies.json"), b"{}").unwrap();
+        std::fs::write(from.join("images").join("a"), b"img").unwrap();
+        let to = root.join("to");
+        assert!(copy_cache_if_empty(&from, &to).unwrap());
+        assert_eq!(std::fs::read(to.join("feed.sqlite")).unwrap(), b"db");
+        assert!(!copy_cache_if_empty(&from, &to).unwrap());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

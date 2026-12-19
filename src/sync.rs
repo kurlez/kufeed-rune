@@ -6,7 +6,93 @@ use crate::model::{
     parse_todo_list, parse_todo_op, Account, ProgressRec, ReadOp, ReadRec, TodoItem,
 };
 use crate::paths::{absolute_url, now_ms};
-use crate::store::{read_op_from_payload, Db, OutboxRow};
+use crate::store::{read_op_from_payload, Db, OutboxRow, SyncMeta};
+
+#[derive(Clone, Debug, Default)]
+pub struct SyncStats {
+    pub added: usize,
+    pub updated: usize,
+    pub skipped: usize,
+}
+
+impl SyncStats {
+    pub fn summary(&self) -> String {
+        format!(
+            "增量同步：新增 {} / 更新 {} / 跳过缓存 {}",
+            self.added, self.updated, self.skipped
+        )
+    }
+}
+
+pub fn body_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn prefetch_slot() -> &'static std::sync::Mutex<HashMap<String, crate::api::RawResp>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<HashMap<String, crate::api::RawResp>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn conditional_get(
+    client: &mut Client,
+    db: &Db,
+    endpoint: &str,
+) -> Result<(crate::api::RawResp, bool), String> {
+    let key = format!("{}{}", client.base, endpoint);
+    if let Ok(mut slot) = prefetch_slot().lock() {
+        if let Some(resp) = slot.remove(&key) {
+            return finish_conditional(db, endpoint, resp);
+        }
+    }
+    let prev = db.sync_meta(endpoint).ok().flatten().unwrap_or_default();
+    let resp = client
+        .call_conditional("GET", endpoint, None, &prev.etag, &prev.last_modified)
+        .map_err(|e| e.to_string())?;
+    finish_conditional(db, endpoint, resp)
+}
+
+fn finish_conditional(
+    db: &Db,
+    endpoint: &str,
+    resp: crate::api::RawResp,
+) -> Result<(crate::api::RawResp, bool), String> {
+    let prev = db.sync_meta(endpoint).ok().flatten().unwrap_or_default();
+    if resp.status == 304 {
+        return Ok((resp, true));
+    }
+    if resp.status < 400 {
+        let hash = body_hash(&resp.bytes);
+        if !prev.body_hash.is_empty() && prev.body_hash == hash {
+            let _ = db.set_sync_meta(
+                endpoint,
+                &SyncMeta {
+                    etag: if resp.etag.is_empty() { prev.etag } else { resp.etag.clone() },
+                    last_modified: if resp.last_modified.is_empty() {
+                        prev.last_modified
+                    } else {
+                        resp.last_modified.clone()
+                    },
+                    body_hash: hash,
+                },
+            );
+            return Ok((resp, true));
+        }
+    }
+    Ok((resp, false))
+}
+
+fn remember_endpoint(db: &Db, endpoint: &str, resp: &crate::api::RawResp) {
+    let _ = db.set_sync_meta(
+        endpoint,
+        &SyncMeta {
+            etag: resp.etag.clone(),
+            last_modified: resp.last_modified.clone(),
+            body_hash: body_hash(&resp.bytes),
+        },
+    );
+}
 
 pub const READ_BATCH: usize = 300;
 pub const TODO_BATCH: usize = 300;
@@ -18,6 +104,7 @@ pub struct SyncOutcome {
     pub account: Option<Account>,
     pub message: String,
     pub flushed: usize,
+    pub stats: SyncStats,
 }
 
 pub fn batches<T: Clone>(ops: &[T], size: usize) -> Vec<Vec<T>> {
@@ -113,6 +200,7 @@ pub fn sync_all(
                 account: None,
                 message: "需要重新登录".into(),
                 flushed: 0,
+                stats: SyncStats::default(),
             };
         }
         Err(err) => {
@@ -122,70 +210,190 @@ pub fn sync_all(
                 account: None,
                 message: format!("离线：{err}"),
                 flushed: 0,
+                stats: SyncStats::default(),
             };
         }
     };
 
-    if let Err(err) = pull_feed(client, db) {
+    let mut stats = SyncStats::default();
+    prefetch_metadata(client, db);
+    if let Err(err) = pull_feed(client, db, &mut stats) {
         return SyncOutcome {
             online: false,
             unauthorized: false,
             account: Some(account),
             message: format!("同步失败，继续使用本地缓存：{err}"),
             flushed: 0,
+            stats,
         };
     }
-    let _ = pull_search(client, db);
-    let _ = pull_people(client, db);
+    let _ = pull_topics(client, db, &mut stats);
+    let _ = pull_search(client, db, &mut stats);
+    let _ = pull_people_stats(client, db, &mut stats);
     let _ = db.set_meta("role", &account.role);
-    let _ = pull_pub(client, db, &account.role);
+    let _ = pull_pub_stats(client, db, &account.role, &mut stats);
     let flushed = flush_outbox(client, db).unwrap_or(0);
     let _ = pull_state(client, db);
     if do_precache {
-        let _ = precache(client, db, precache_n, image_max);
+        let _ = precache_stats(client, db, precache_n, image_max, &mut stats);
     } else {
-        let _ = cache_posters(client, db, 12, image_max);
+        let _ = cache_posters(client, db, 12, image_max, &mut stats);
     }
     let _ = db.set_meta("last_sync", &now_ms().to_string());
     SyncOutcome {
         online: true,
         unauthorized: false,
         account: Some(account),
-        message: "已同步".into(),
+        message: stats.summary(),
         flushed,
+        stats,
     }
 }
 
-fn pull_feed(client: &mut Client, db: &Db) -> Result<(), String> {
-    let resp = client.get_json("/api/feed?f=items").map_err(|e| e.to_string())?;
+fn prefetch_metadata(client: &Client, db: &Db) {
+    let endpoints = [
+        "/api/feed?f=items",
+        "/topics.json",
+        "/people.json",
+        "/api/fulltext?f=pub",
+        "/read/pub.json",
+        "/api/progress",
+    ];
+    let mut jobs = Vec::new();
+    for endpoint in endpoints {
+        let prev = db.sync_meta(endpoint).ok().flatten().unwrap_or_default();
+        jobs.push((endpoint.to_string(), prev.etag, prev.last_modified));
+    }
+    let base = client.base.clone();
+    let jar = client.jar.clone();
+    std::thread::scope(|scope| {
+        for (endpoint, etag, last_modified) in jobs {
+            let base = base.clone();
+            let jar = jar.clone();
+            scope.spawn(move || {
+                if let Ok(mut worker) = Client::new(base.clone(), jar) {
+                    if let Ok(resp) = worker.call_conditional("GET", &endpoint, None, &etag, &last_modified) {
+                        if let Ok(mut slot) = prefetch_slot().lock() {
+                            slot.insert(format!("{base}{endpoint}"), resp);
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn pull_feed(client: &mut Client, db: &Db, stats: &mut SyncStats) -> Result<(), String> {
+    let endpoint = "/api/feed?f=items";
+    let (resp, unchanged) = conditional_get(client, db, endpoint)?;
+    if unchanged {
+        stats.skipped += 1;
+        return Ok(());
+    }
+    if resp.status == 401 || resp.status == 403 {
+        return Err(format!("信息流返回 {}", resp.status));
+    }
+    if resp.status >= 400 {
+        return Err(format!("信息流返回 {}", resp.status));
+    }
     let feed = parse_feed(&resp.body)?;
     if feed.items.is_empty() && feed.updated.is_empty() && feed.topics.is_empty() {
         return Err("信息流是空的".into());
     }
-    db.replace_feed(&feed).map_err(|e| e.to_string())
+    let delta = db.upsert_feed_incremental(&feed).map_err(|e| e.to_string())?;
+    stats.added += delta.added;
+    stats.updated += delta.updated;
+    stats.skipped += delta.skipped;
+    remember_endpoint(db, endpoint, &resp);
+    Ok(())
+}
+
+fn pull_topics(client: &mut Client, db: &Db, stats: &mut SyncStats) -> Result<(), String> {
+    let endpoint = "/topics.json";
+    let (resp, unchanged) = conditional_get(client, db, endpoint)?;
+    if unchanged {
+        stats.skipped += 1;
+        return Ok(());
+    }
+    if resp.status >= 400 {
+        return Ok(());
+    }
+    let topics = crate::model::parse_topics_doc(&resp.body)?;
+    if topics.is_empty() {
+        return Ok(());
+    }
+    let feed = crate::model::ParsedFeed {
+        updated: String::new(),
+        sources: Vec::new(),
+        topics,
+        items: Vec::new(),
+    };
+    let delta = db.upsert_feed_incremental(&feed).map_err(|e| e.to_string())?;
+    stats.added += delta.added;
+    stats.updated += delta.updated;
+    stats.skipped += delta.skipped;
+    remember_endpoint(db, endpoint, &resp);
+    Ok(())
 }
 
 pub fn pull_people(client: &mut Client, db: &Db) -> Result<(), String> {
-    let resp = client.call("GET", "/people.json", None).map_err(|e| e.to_string())?;
+    let mut stats = SyncStats::default();
+    pull_people_stats(client, db, &mut stats)
+}
+
+fn pull_people_stats(client: &mut Client, db: &Db, stats: &mut SyncStats) -> Result<(), String> {
+    let endpoint = "/people.json";
+    let (resp, unchanged) = conditional_get(client, db, endpoint)?;
+    if unchanged {
+        stats.skipped += 1;
+        return Ok(());
+    }
     if resp.status >= 400 {
         return Ok(());
     }
     crate::people::parse_people(&resp.body)?;
-    db.set_meta("people_json", &resp.body).map_err(|e| e.to_string())?;
-    db.set_meta("people_cached_at", &now_ms().to_string())
-        .map_err(|e| e.to_string())?;
+    let prev = db.meta("people_json").ok().flatten().unwrap_or_default();
+    if prev == resp.body {
+        stats.skipped += 1;
+    } else {
+        if prev.is_empty() {
+            stats.added += 1;
+        } else {
+            stats.updated += 1;
+        }
+        db.set_meta("people_json", &resp.body).map_err(|e| e.to_string())?;
+        db.set_meta("people_cached_at", &now_ms().to_string())
+            .map_err(|e| e.to_string())?;
+    }
+    remember_endpoint(db, endpoint, &resp);
     Ok(())
 }
 
-fn pull_search(client: &mut Client, db: &Db) -> Result<(), String> {
-    let resp = client.call("GET", "/api/feed?f=search", None).map_err(|e| e.to_string())?;
+fn pull_search(client: &mut Client, db: &Db, stats: &mut SyncStats) -> Result<(), String> {
+    let endpoint = "/api/feed?f=search";
+    let (resp, unchanged) = conditional_get(client, db, endpoint)?;
+    if unchanged {
+        stats.skipped += 1;
+        return Ok(());
+    }
     if resp.status >= 400 {
         return Ok(());
     }
     let map = parse_search(&resp.body)?;
     for (id, text) in map {
+        let prev = db.document(&id, "检索").ok().flatten().unwrap_or_default();
+        if prev == text {
+            stats.skipped += 1;
+            continue;
+        }
+        if prev.is_empty() {
+            stats.added += 1;
+        } else {
+            stats.updated += 1;
+        }
         let _ = db.put_document(&id, "检索", &text);
     }
+    remember_endpoint(db, endpoint, &resp);
     Ok(())
 }
 
@@ -401,6 +609,16 @@ fn cache_read(db: &Db, name: &str) -> Option<Vec<u8>> {
 }
 
 pub fn pull_pub(client: &mut Client, db: &Db, role: &str) -> Result<crate::reader::PubIndex, String> {
+    let mut stats = SyncStats::default();
+    pull_pub_stats(client, db, role, &mut stats)
+}
+
+fn pull_pub_stats(
+    client: &mut Client,
+    db: &Db,
+    role: &str,
+    stats: &mut SyncStats,
+) -> Result<crate::reader::PubIndex, String> {
     let paths: &[&str] = if is_admin(role) {
         &["/read/pub.json", "/api/fulltext?f=pub"]
     } else {
@@ -408,31 +626,60 @@ pub fn pull_pub(client: &mut Client, db: &Db, role: &str) -> Result<crate::reade
     };
     let mut last_err = "无法读取阅读目录".to_string();
     for path in paths {
-        match client.call("GET", path, None) {
-            Ok(resp) if resp.status < 400 => {
+        match conditional_get(client, db, path) {
+            Ok((resp, true)) => {
+                stats.skipped += 1;
+                if let Some(bytes) = cache_read(db, "pub.json") {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        return crate::reader::parse_pub(&text);
+                    }
+                }
+                if resp.status < 400 {
+                    if let Ok(index) = crate::reader::parse_pub(&resp.body) {
+                        return Ok(index);
+                    }
+                }
+            }
+            Ok((resp, false)) if resp.status < 400 => {
                 if let Ok(index) = crate::reader::parse_pub(&resp.body) {
                     cache_write(db, "pub.json", resp.body.as_bytes());
                     for (k, img) in &index.imgs {
                         let _ = db.put_image_index(k, img);
                     }
+                    let mut rows = Vec::new();
                     for (id, item) in &index.items {
                         if let Some(sum) = &item.sum {
-                            let _ = db.put_document(id, "sum", &sum.html);
+                            let prev = db.document(id, "sum").ok().flatten().unwrap_or_default();
+                            if prev == sum.html {
+                                stats.skipped += 1;
+                            } else {
+                                if prev.is_empty() {
+                                    stats.added += 1;
+                                } else {
+                                    stats.updated += 1;
+                                }
+                                rows.push((id.clone(), "sum".into(), sum.html.clone()));
+                            }
                         }
                         if let Some((reason, excerpt)) = &item.web_fail {
                             let note = format!(
                                 "<p>没能提取出阅读模式（{reason}）</p><p>{}</p>",
                                 excerpt.replace('<', "&lt;")
                             );
-                            let _ = db.put_document(id, "webFail", &note);
+                            let prev = db.document(id, "webFail").ok().flatten().unwrap_or_default();
+                            if prev != note {
+                                rows.push((id.clone(), "webFail".into(), note));
+                            }
                         }
                     }
+                    let _ = db.put_documents(&rows);
+                    remember_endpoint(db, path, &resp);
                     return Ok(index);
                 }
                 last_err = "阅读目录格式无效".into();
             }
-            Ok(resp) => last_err = format!("阅读目录返回 {}", resp.status),
-            Err(e) => last_err = e.to_string(),
+            Ok((resp, false)) => last_err = format!("阅读目录返回 {}", resp.status),
+            Err(e) => last_err = e,
         }
     }
     if let Some(bytes) = cache_read(db, "pub.json") {
@@ -472,6 +719,15 @@ fn load_gated_shard(
             return Ok(v);
         }
     }
+    let bin_name = format!("g{shard}.bin");
+    if let Some(bytes) = cache_read(db, &bin_name) {
+        if let Ok(plain) = crate::reader::decrypt_shard(&bytes, key) {
+            if let Ok(v) = serde_json::from_slice(&plain) {
+                cache_write(db, &plain_name, &plain);
+                return Ok(v);
+            }
+        }
+    }
     let path = format!("/read/g{shard}.bin");
     let resp = client.call("GET", &path, None).map_err(|e| e.to_string())?;
     if resp.status >= 400 {
@@ -490,8 +746,58 @@ fn store_tabs(db: &Db, id: &str, tabs: &[(String, String)]) -> Result<(), String
     Ok(())
 }
 
+fn precache_shards(client: &mut Client, db: &Db, ids: &[String]) -> Result<(), String> {
+    let role = db.meta("role").ok().flatten().unwrap_or_default();
+    if !is_admin(&role) {
+        return Ok(());
+    }
+    let Some(index) = pull_pub(client, db, &role).ok() else {
+        return Ok(());
+    };
+    let key = reader_key(client, db)?;
+    let mut by_shard: HashMap<i64, Vec<String>> = HashMap::new();
+    for id in ids {
+        let ready = db.document(id, "full").ok().flatten().is_some()
+            || db.document(id, "web").ok().flatten().is_some();
+        if ready {
+            continue;
+        }
+        if let Some(shard) = index.items.get(id).and_then(|item| item.g) {
+            by_shard.entry(shard).or_default().push(id.clone());
+        }
+    }
+    for (shard, shard_ids) in by_shard {
+        let gated = load_gated_shard(client, db, shard, &key)?;
+        let mut rows = Vec::new();
+        for id in shard_ids {
+            let (full, web) = crate::reader::gated_docs(&gated, &id);
+            if let Some(doc) = full {
+                rows.push((id.clone(), "full".into(), doc.html));
+            }
+            if let Some(doc) = web {
+                rows.push((id, "web".into(), doc.html));
+            }
+        }
+        let _ = db.put_documents(&rows);
+    }
+    Ok(())
+}
+
 pub fn fetch_article(client: &mut Client, db: &Db, id: &str, image_max: u64) -> Result<(), String> {
     let role = db.meta("role").ok().flatten().unwrap_or_default();
+    let have_body = ["sum", "full", "web"]
+        .iter()
+        .any(|tab| db.document(id, tab).ok().flatten().is_some());
+    if have_body {
+        let mut bodies = Vec::new();
+        for tab in ["sum", "full", "web"] {
+            if let Ok(Some(body)) = db.document(id, tab) {
+                bodies.push(body);
+            }
+        }
+        cache_images_parallel(client, db, id, &bodies, image_max, None, &role);
+        return Ok(());
+    }
     let pub_index = pull_pub(client, db, &role).ok();
     if let Some(index) = &pub_index {
         if let Some(item) = index.items.get(id) {
@@ -553,46 +859,105 @@ pub fn fetch_article(client: &mut Client, db: &Db, id: &str, image_max: u64) -> 
         }
     }
 
+    let mut bodies = Vec::new();
     for tab in ["sum", "full", "web"] {
         if let Ok(Some(body)) = db.document(id, tab) {
-            cache_reader_images(client, db, id, &body, image_max, pub_index.as_ref(), &role);
-            cache_markdown_images(client, db, id, &body, image_max);
+            bodies.push(body);
         }
     }
+    cache_images_parallel(client, db, id, &bodies, image_max, pub_index.as_ref(), &role);
     Ok(())
 }
 
-fn cache_reader_images(
-    client: &mut Client,
+fn cache_images_parallel(
+    client: &Client,
     db: &Db,
     id: &str,
-    body: &str,
+    bodies: &[String],
     image_max: u64,
     pub_index: Option<&crate::reader::PubIndex>,
     role: &str,
 ) {
-    let doc = crate::html::parse_html(body);
-    for key in doc.image_keys() {
-        let cache_url = format!("img:{key}");
-        if db.touch_image(&crate::paths::fnv_key(&cache_url)).ok().flatten().is_some() {
-            continue;
+    let mut jobs = Vec::new();
+    for body in bodies {
+        let doc = crate::html::parse_html(body);
+        for key in doc.image_keys() {
+            let cache_url = format!("img:{key}");
+            if db.has_image(&crate::paths::fnv_key(&cache_url)).unwrap_or(false) {
+                continue;
+            }
+            jobs.push(cache_url);
         }
-        if is_admin(role) {
-            if let Some(index) = pub_index {
-                if let Some(img) = index.imgs.get(&key).cloned().or_else(|| db.image_index(&key).ok().flatten()) {
-                    if let Ok(bytes) = load_admin_image(client, db, &img) {
-                        let _ = db.put_image(&cache_url, &bytes, image_max);
-                        continue;
+        for src in markdown_image_srcs(body) {
+            let url = if src.starts_with("http://") || src.starts_with("https://") {
+                src
+            } else if src.starts_with("img:") || (!src.contains('/') && !src.contains('.')) {
+                format!("/api/fulltext?img={src}&id={id}")
+            } else {
+                src
+            };
+            let abs = absolute_url(&client.base, &url);
+            if db.has_image(&crate::paths::fnv_key(&abs)).unwrap_or(false) {
+                continue;
+            }
+            jobs.push(url);
+        }
+    }
+    jobs.sort();
+    jobs.dedup();
+    if jobs.is_empty() {
+        return;
+    }
+    let workers = jobs.len().clamp(1, 6);
+    let home = db.home.clone();
+    std::thread::scope(|scope| {
+        for chunk in jobs.chunks(jobs.len().div_ceil(workers)) {
+            let chunk = chunk.to_vec();
+            let mut worker = client.clone();
+            let home = home.clone();
+            let id = id.to_string();
+            let role = role.to_string();
+            let index = pub_index.cloned();
+            scope.spawn(move || {
+                let Ok(db) = Db::open(&home) else { return };
+                for job in chunk {
+                    if job.starts_with("img:") {
+                        let key = job.trim_start_matches("img:");
+                        let _ = cache_one_reader_image(&mut worker, &db, &id, key, image_max, index.as_ref(), &role);
+                    } else {
+                        let _ = fetch_image(&mut worker, &db, &job, image_max);
                     }
+                }
+            });
+        }
+    });
+}
+
+fn cache_one_reader_image(
+    client: &mut Client,
+    db: &Db,
+    id: &str,
+    key: &str,
+    image_max: u64,
+    pub_index: Option<&crate::reader::PubIndex>,
+    role: &str,
+) -> Result<(), String> {
+    let cache_url = format!("img:{key}");
+    if db.has_image(&crate::paths::fnv_key(&cache_url)).unwrap_or(false) {
+        return Ok(());
+    }
+    if is_admin(role) {
+        if let Some(index) = pub_index {
+            if let Some(img) = index.imgs.get(key).cloned().or_else(|| db.image_index(key).ok().flatten()) {
+                if let Ok(bytes) = load_admin_image(client, db, &img) {
+                    let _ = db.put_image(&cache_url, &bytes, image_max);
+                    return Ok(());
                 }
             }
         }
-        let path = format!("/api/fulltext?img={key}&id={id}");
-        let _ = fetch_image_as(client, db, &path, &cache_url, image_max);
-        if !key.starts_with("http") {
-            let _ = fetch_image(client, db, &key, image_max);
-        }
     }
+    let path = format!("/api/fulltext?img={key}&id={id}");
+    fetch_image_as(client, db, &path, &cache_url, image_max)
 }
 
 fn load_admin_image(client: &mut Client, db: &Db, img: &crate::reader::ImgRef) -> Result<Vec<u8>, String> {
@@ -619,7 +984,7 @@ fn fetch_image_as(
     image_max: u64,
 ) -> Result<(), String> {
     let key = crate::paths::fnv_key(cache_url);
-    if db.touch_image(&key).ok().flatten().is_some() {
+    if db.has_image(&key).unwrap_or(false) {
         return Ok(());
     }
     let url = absolute_url(&client.base, path_or_url);
@@ -630,19 +995,6 @@ fn fetch_image_as(
     db.put_image(cache_url, &resp.bytes, image_max)
         .map_err(|e| e.to_string())?;
     Ok(())
-}
-
-fn cache_markdown_images(client: &mut Client, db: &Db, id: &str, body: &str, image_max: u64) {
-    for src in markdown_image_srcs(body) {
-        let url = if src.starts_with("http://") || src.starts_with("https://") {
-            src.clone()
-        } else if src.starts_with("img:") || (!src.contains('/') && !src.contains('.')) {
-            format!("/api/fulltext?img={src}&id={id}")
-        } else {
-            src.clone()
-        };
-        let _ = fetch_image(client, db, &url, image_max);
-    }
 }
 
 pub fn markdown_image_srcs(body: &str) -> Vec<String> {
@@ -665,7 +1017,7 @@ pub fn markdown_image_srcs(body: &str) -> Vec<String> {
 pub fn fetch_image(client: &mut Client, db: &Db, path_or_url: &str, image_max: u64) -> Result<(), String> {
     let url = absolute_url(&client.base, path_or_url);
     let key = crate::paths::fnv_key(&url);
-    if db.touch_image(&key).ok().flatten().is_some() {
+    if db.has_image(&key).unwrap_or(false) {
         return Ok(());
     }
     let resp = client.call("GET", &url, None).map_err(|e| e.to_string())?;
@@ -676,10 +1028,22 @@ pub fn fetch_image(client: &mut Client, db: &Db, path_or_url: &str, image_max: u
     Ok(())
 }
 
-fn cache_posters(client: &mut Client, db: &Db, limit: usize, image_max: u64) -> Result<(), String> {
+fn cache_posters(
+    client: &mut Client,
+    db: &Db,
+    limit: usize,
+    image_max: u64,
+    stats: &mut SyncStats,
+) -> Result<(), String> {
     let items = db.load_items().map_err(|e| e.to_string())?;
     for item in items.iter().take(limit) {
         if let Some(path) = item.media_path() {
+            let url = absolute_url(&client.base, path);
+            let key = crate::paths::fnv_key(&url);
+            if db.has_image(&key).unwrap_or(false) {
+                stats.skipped += 1;
+                continue;
+            }
             let _ = fetch_image(client, db, path, image_max);
         }
     }
@@ -687,6 +1051,17 @@ fn cache_posters(client: &mut Client, db: &Db, limit: usize, image_max: u64) -> 
 }
 
 pub fn precache(client: &mut Client, db: &Db, n: usize, image_max: u64) -> Result<usize, String> {
+    let mut stats = SyncStats::default();
+    precache_stats(client, db, n, image_max, &mut stats)
+}
+
+fn precache_stats(
+    client: &mut Client,
+    db: &Db,
+    n: usize,
+    image_max: u64,
+    stats: &mut SyncStats,
+) -> Result<usize, String> {
     let items = db.load_items().map_err(|e| e.to_string())?;
     let todos = db.load_todos().unwrap_or_default();
     let mut ids: Vec<String> = items.iter().take(n).map(|it| it.id.clone()).collect();
@@ -697,17 +1072,28 @@ pub fn precache(client: &mut Client, db: &Db, n: usize, image_max: u64) -> Resul
         }
     }
     let mut done = 0;
+    let _ = precache_shards(client, db, &ids);
     for id in &ids {
+        let had_sum = db.document(id, "sum").ok().flatten().is_some();
         if fetch_article(client, db, id, image_max).is_ok() {
             done += 1;
+            if had_sum {
+                stats.skipped += 1;
+            }
         }
         if let Some(item) = items.iter().find(|it| &it.id == id) {
             if let Some(path) = item.media_path() {
-                let _ = fetch_image(client, db, path, image_max);
+                let url = absolute_url(&client.base, path);
+                let key = crate::paths::fnv_key(&url);
+                if db.has_image(&key).unwrap_or(false) {
+                    stats.skipped += 1;
+                } else {
+                    let _ = fetch_image(client, db, path, image_max);
+                }
             }
         }
     }
-    let _ = pull_people(client, db);
+    let _ = pull_people_stats(client, db, stats);
     let _ = db.set_meta("precache_done", &done.to_string());
     let _ = db.set_meta(
         "precache_status",
@@ -944,6 +1330,96 @@ mod tests {
         let docs = db.load_documents().unwrap();
         assert!(docs[&("85f4bae9d7".into(), "sum".into())].contains("会员摘要"));
         assert!(docs[&("85f4bae9d7".into(), "web".into())].contains("会员原网页"));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    fn feed_body(extra: bool) -> String {
+        let mut items = vec![serde_json::json!({
+            "id": "aaaaaaaaaa",
+            "date": "2026-12-18",
+            "title": "第一篇",
+            "source": "links",
+            "type": "article",
+            "takeaway": "摘要一"
+        })];
+        if extra {
+            items.push(serde_json::json!({
+                "id": "bbbbbbbbbb",
+                "date": "2026-12-19",
+                "title": "第二篇",
+                "source": "links",
+                "type": "article",
+                "takeaway": "摘要二"
+            }));
+        }
+        serde_json::json!({
+            "updated": "2026-12-19",
+            "items": items,
+            "topics": []
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn second_sync_skips_unchanged_payloads_and_one_new_item_writes_once() {
+        let feed = Arc::new(Mutex::new(feed_body(false)));
+        let feed2 = feed.clone();
+        let server = spawn(move |req| {
+            let inm = req.headers.get("if-none-match").cloned().unwrap_or_default();
+            if req.path.starts_with("/api/auth?op=me") {
+                return HttpResp::json(
+                    200,
+                    r#"{"user":{"username":"reader","role":"member","status":"active"},"via":"session"}"#,
+                );
+            }
+            let (etag, body) = if req.path.starts_with("/api/feed?f=items") {
+                let body = feed2.lock().unwrap().clone();
+                let etag = if body.contains("bbbbbbbbbb") { "\"feed-2\"" } else { "\"feed-1\"" };
+                (etag.to_string(), body)
+            } else if req.path.starts_with("/api/feed?f=search") {
+                ("\"search-1\"".into(), r#"{"v":1,"items":{}}"#.into())
+            } else if req.path.starts_with("/people.json") {
+                ("\"people-1\"".into(), r#"{"topics":[],"people":[],"items":[]}"#.into())
+            } else if req.path.starts_with("/topics.json") {
+                ("\"topics-1\"".into(), "[]".into())
+            } else if req.path.starts_with("/api/fulltext?f=pub") || req.path.starts_with("/read/pub.json") {
+                ("\"pub-1\"".into(), r#"{"v":1,"items":{},"imgs":{}}"#.into())
+            } else if req.path.starts_with("/api/state") {
+                return HttpResp::json(200, r#"{"parts":{"read":{"items":{}},"todo":{"items":[]}}}"#);
+            } else if req.path.starts_with("/api/progress") {
+                return HttpResp::json(200, r#"{"items":{}}"#);
+            } else {
+                return HttpResp::json(404, r#"{"error":"missing"}"#);
+            };
+            if inm == etag {
+                let mut resp = HttpResp::json(304, "");
+                resp.headers.push(("etag".into(), etag));
+                return resp;
+            }
+            let mut resp = HttpResp::json(200, &body);
+            resp.headers.push(("etag".into(), etag));
+            resp
+        });
+
+        let home = tmp();
+        let db = Db::open(&home).unwrap();
+        let mut client = Client::new(&server.url, CookieJar::default()).unwrap();
+        let first = sync_all(&mut client, &db, 0, 1024 * 1024, false);
+        assert!(first.online, "{}", first.message);
+        assert_eq!(db.load_items().unwrap().len(), 1);
+        assert!(first.stats.added >= 1, "{}", first.message);
+
+        let second = sync_all(&mut client, &db, 0, 1024 * 1024, false);
+        assert!(second.message.contains("增量同步"), "{}", second.message);
+        assert_eq!(second.stats.added, 0, "{}", second.message);
+        assert_eq!(second.stats.updated, 0, "{}", second.message);
+        assert!(second.stats.skipped >= 1, "{}", second.message);
+        assert_eq!(db.load_items().unwrap().len(), 1);
+
+        *feed.lock().unwrap() = feed_body(true);
+        let third = sync_all(&mut client, &db, 0, 1024 * 1024, false);
+        assert_eq!(third.stats.added, 1, "{}", third.message);
+        assert_eq!(db.load_items().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(home);
     }
 }

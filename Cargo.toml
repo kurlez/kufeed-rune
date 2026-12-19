@@ -34,3 +34,10 @@ incremental = true
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[profile.dev-win]
+inherits = "release"
+opt-level = 2
+lto = false
+debug = 0
+codegen-units = 16

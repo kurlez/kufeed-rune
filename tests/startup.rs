@@ -49,7 +49,7 @@ fn old_schema_upgrades_and_large_library_stays_responsive() {
     }
 
     let db = Db::open(&home).unwrap();
-    assert_eq!(db.user_version().unwrap(), 3);
+    assert_eq!(db.user_version().unwrap(), 5);
 
     let mut items = Vec::new();
     let mut topics = Vec::new();
