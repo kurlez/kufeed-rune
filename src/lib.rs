@@ -1,6 +1,7 @@
 //! 每日推荐桌面客户端的协议、本地库与界面。
 
 pub mod api;
+pub mod creator;
 pub mod demo;
 pub mod html;
 pub mod keys;

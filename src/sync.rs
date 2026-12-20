@@ -234,6 +234,9 @@ pub fn sync_all(
     let _ = pull_pub_stats(client, db, &account.role, &mut stats);
     let flushed = flush_outbox(client, db).unwrap_or(0);
     let _ = pull_state(client, db);
+    if is_admin(&account.role) {
+        let _ = pull_creator(client, db);
+    }
     if do_precache {
         let _ = precache_stats(client, db, precache_n, image_max, &mut stats);
     } else {
@@ -334,6 +337,38 @@ fn pull_topics(client: &mut Client, db: &Db, stats: &mut SyncStats) -> Result<()
     stats.skipped += delta.skipped;
     remember_endpoint(db, endpoint, &resp);
     Ok(())
+}
+
+pub fn pull_creator(client: &mut Client, db: &Db) -> Result<crate::creator::CreatorState, String> {
+    let resp = client
+        .call("GET", "/api/state?p=creator", None)
+        .map_err(|e| e.to_string())?;
+    if resp.status == 403 {
+        let _ = db.set_meta("creator_forbidden", "1");
+        return Err("创作仅管理员可用".into());
+    }
+    if resp.status >= 400 {
+        return Err(format!("创作状态返回 {}", resp.status));
+    }
+    let state = crate::creator::parse_creator_state(&resp.body)?;
+    db.set_meta("creator_state", &resp.body).map_err(|e| e.to_string())?;
+    let _ = db.set_meta("creator_forbidden", "0");
+    Ok(state)
+}
+
+pub fn post_creator(client: &mut Client, db: &Db, body: &serde_json::Value) -> Result<crate::creator::CreatorState, String> {
+    let resp = client
+        .call("POST", "/api/state?p=creator", Some(body.to_string().as_bytes()))
+        .map_err(|e| e.to_string())?;
+    if resp.status == 403 {
+        return Err("创作仅管理员可用".into());
+    }
+    if resp.status >= 400 {
+        return Err(crate::model::error_message(&resp.body).unwrap_or_else(|| format!("创作操作失败（{}）", resp.status)));
+    }
+    let state = crate::creator::parse_creator_state(&resp.body)?;
+    db.set_meta("creator_state", &resp.body).map_err(|e| e.to_string())?;
+    Ok(state)
 }
 
 pub fn pull_people(client: &mut Client, db: &Db) -> Result<(), String> {

@@ -43,6 +43,7 @@ enum Page {
     Todo,
     Done,
     Opinions,
+    Creator,
     Settings,
 }
 
@@ -124,6 +125,27 @@ pub struct AppState {
     toast: String,
     toast_until: i64,
     image_dims: HashMap<String, (f32, f32)>,
+    role: String,
+    creator: crate::creator::CreatorState,
+    creator_forbidden: bool,
+    creator_tab: u8,
+    creator_selected: HashSet<String>,
+    composer_open: bool,
+    composer_id: String,
+    composer_ref: String,
+    composer_topic: String,
+    composer_items: Vec<String>,
+    composer_snaps: Vec<crate::creator::ItemSnapshot>,
+    composer_platforms: Vec<String>,
+    composer_style: String,
+    composer_label: TextEdit,
+    composer_angle: TextEdit,
+    composer_title: TextEdit,
+    revision_edit: TextEdit,
+    creator_rating: f64,
+    approve_task: String,
+    expanded_drafts: HashSet<String>,
+    pool_filter: TextEdit,
 }
 
 impl AppState {
@@ -192,6 +214,27 @@ impl AppState {
             toast: String::new(),
             toast_until: 0,
             image_dims: HashMap::new(),
+            role: String::new(),
+            creator: crate::creator::CreatorState::default(),
+            creator_forbidden: false,
+            creator_tab: 0,
+            creator_selected: HashSet::new(),
+            composer_open: false,
+            composer_id: String::new(),
+            composer_ref: String::new(),
+            composer_topic: String::new(),
+            composer_items: Vec::new(),
+            composer_snaps: Vec::new(),
+            composer_platforms: vec!["小红书".into()],
+            composer_style: "纸面志".into(),
+            composer_label: TextEdit::default(),
+            composer_angle: TextEdit::default(),
+            composer_title: TextEdit::default(),
+            revision_edit: TextEdit::default(),
+            creator_rating: 4.0,
+            approve_task: String::new(),
+            expanded_drafts: HashSet::new(),
+            pool_filter: TextEdit::default(),
         }
     }
 }
@@ -203,6 +246,8 @@ pub fn boot() -> AppState {
         s.page = Page::Feed;
         s.signed_in = true;
         s.username_label = "演示".into();
+        s.role = "admin".into();
+        s.creator = crate::creator::demo_state();
         s.link = Link::Online;
         s.status = "演示数据".into();
         return s;
@@ -297,6 +342,13 @@ fn reload_db(s: &mut AppState, db: &Db) {
     if let Ok(Some(raw)) = db.meta("people_json") {
         if let Ok(doc) = crate::people::parse_people(&raw) {
             s.people = doc;
+        }
+    }
+    s.role = db.meta("role").ok().flatten().unwrap_or_default();
+    s.creator_forbidden = db.meta("creator_forbidden").ok().flatten().as_deref() == Some("1");
+    if let Ok(Some(raw)) = db.meta("creator_state") {
+        if let Ok(state) = crate::creator::parse_creator_state(&raw) {
+            s.creator = state;
         }
     }
 }
@@ -557,6 +609,12 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     if s.pending_external.is_some() {
         external_dialog(s, &k, &mut overlays);
     }
+    if s.composer_open {
+        composer_dialog(s, &k, &mut overlays);
+    }
+    if !s.approve_task.is_empty() {
+        approve_dialog(s, &k, &mut overlays);
+    }
     if s.lightbox.is_some() {
         overlays.push(lightbox_overlay(s, &k));
     }
@@ -638,6 +696,21 @@ fn sidebar(s: &AppState, k: &Kit) -> El {
         .child(nav_item(s, k, "待办 / 收藏", &ICON_TODO, Page::Todo, current, Some(todos)))
         .child(nav_item(s, k, "已读", &ICON_FEED, Page::Done, current, None))
         .child(nav_item(s, k, "观点", &ICON_TOPIC, Page::Opinions, current, Some(s.people.people.len())))
+        .child(nav_item(
+            s,
+            k,
+            "创作",
+            &ICON_TODO,
+            Page::Creator,
+            current,
+            Some(
+                s.creator
+                    .tasks
+                    .iter()
+                    .filter(|t| crate::creator::task_is_active(&t.status))
+                    .count(),
+            ),
+        ))
         .child(nav_item(s, k, "设置", &ICON_SETTINGS, Page::Settings, current, None))
         .child(el().grow(1.0))
         .child(
@@ -1037,6 +1110,9 @@ fn nav_item(
             if page == Page::Feed {
                 s.kind.clear();
             }
+            if page == Page::Creator {
+                refresh_creator(s);
+            }
             s.shortcuts_open = false;
         })
         .child(icon(glyph, 16.0).color(if active { k.c.text_accent } else { k.c.icon_muted }))
@@ -1125,6 +1201,7 @@ fn page_title(s: &AppState) -> &'static str {
         Page::Todo => "待办",
         Page::Done => "已读",
         Page::Opinions => "观点",
+        Page::Creator => "创作",
         Page::Settings => "设置",
     }
 }
@@ -1138,6 +1215,7 @@ fn page_body(s: &AppState, k: &Kit) -> El {
         Page::Todo => todo_view(s, k),
         Page::Done => done_view(s, k),
         Page::Opinions => opinions_view(s, k),
+        Page::Creator => creator_view(s, k),
         Page::Settings => settings_view(s, k),
     }
 }
@@ -1950,6 +2028,13 @@ fn reader_view(s: &AppState, k: &Kit) -> El {
                         .control_size(ControlSize::Small)
                         .shortcut("B")
                         .on_press(|s: &mut AppState| toggle_bookmark(s))
+                        .build(k),
+                )
+                .child(
+                    Button::new("✎ 创作")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| open_item_composer(s))
                         .build(k),
                 )
                 .child(
@@ -2902,11 +2987,17 @@ fn topic_detail(s: &AppState, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .child(
-            row().px(24.0).py(4.0).child(
+            row().px(24.0).py(4.0).gap(8.0).child(
                 Button::new("返回主题")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut AppState| s.page = Page::Topics)
+                    .build(k),
+            ).child(
+                Button::new("✎ 专题创作")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| open_topic_composer(s))
                     .build(k),
             ),
         )
@@ -3302,6 +3393,602 @@ fn shortcuts_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
         .on_close(|s: &mut AppState| s.shortcuts_open = false)
         .child(body)
         .build(k, overlays);
+}
+
+fn snapshot_of(item: &Item) -> crate::creator::ItemSnapshot {
+    crate::creator::ItemSnapshot {
+        id: item.id.clone(),
+        title: item.title.clone(),
+        source: item.source.clone(),
+        url: item.url.clone(),
+        date: item.date.clone(),
+        topic: item.topic_ids.first().cloned().unwrap_or_default(),
+    }
+}
+
+fn open_item_composer(s: &mut AppState) {
+    let Some(item) = s.items.iter().find(|it| it.id == s.open_id).cloned() else {
+        return;
+    };
+    s.composer_open = true;
+    s.composer_id.clear();
+    s.composer_ref = crate::creator::item_ref(&item.id);
+    s.composer_topic = item.topic_ids.first().cloned().unwrap_or_default();
+    s.composer_items = vec![item.id.clone()];
+    s.composer_snaps = vec![snapshot_of(&item)];
+    s.composer_label = TextEdit::default();
+    s.composer_angle = TextEdit::default();
+    s.composer_title = TextEdit::new(&item.title);
+    refresh_creator(s);
+}
+
+fn open_topic_composer(s: &mut AppState) {
+    let Some(topic) = s.topics.iter().find(|t| t.id == s.open_topic).cloned() else {
+        return;
+    };
+    s.composer_open = true;
+    s.composer_id.clear();
+    s.composer_ref = crate::creator::topic_ref(&topic.id);
+    s.composer_topic = topic.title.clone();
+    s.composer_items = topic.items.clone();
+    s.composer_snaps = topic
+        .items
+        .iter()
+        .filter_map(|id| s.items.iter().find(|it| &it.id == id).map(snapshot_of))
+        .collect();
+    s.composer_label = TextEdit::default();
+    s.composer_angle = TextEdit::default();
+    s.composer_title = TextEdit::new(&topic.title);
+    refresh_creator(s);
+}
+
+fn edit_idea(s: &mut AppState, id: &str) {
+    let Some(idea) = s.creator.ideas.iter().find(|idea| idea.id == id).cloned() else {
+        return;
+    };
+    s.composer_open = true;
+    s.composer_id = idea.id;
+    s.composer_ref = idea.r#ref;
+    s.composer_topic = idea.topic;
+    s.composer_items = idea.item_ids;
+    s.composer_snaps = idea.item_snapshots;
+    s.composer_platforms = if idea.platforms.is_empty() {
+        vec!["小红书".into()]
+    } else {
+        idea.platforms
+    };
+    s.composer_style = if idea.style.is_empty() { "纸面志".into() } else { idea.style };
+    s.composer_label = TextEdit::new(&idea.label);
+    s.composer_angle = TextEdit::new(&idea.angle);
+    s.composer_title = TextEdit::new(&idea.label);
+}
+
+fn refresh_creator(s: &mut AppState) {
+    if s.demo || headless_capture() || !s.signed_in {
+        return;
+    }
+    let Some(handle) = s.handle.clone() else { return };
+    let server = s.server.clone();
+    let home = s.home.clone();
+    std::thread::spawn(move || {
+        let jar = CookieJar::load(&cookie_path(&home));
+        let result = (|| {
+            let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
+            let db = Db::open(&home).map_err(|e| e.to_string())?;
+            sync::pull_creator(&mut client, &db)
+        })();
+        handle.update(move |s, _| match result {
+            Ok(state) => {
+                s.creator = state;
+                s.creator_forbidden = false;
+            }
+            Err(err) if err.contains("管理员") => {
+                s.creator_forbidden = true;
+                s.toast = err;
+                s.toast_until = now_ms() + 3000;
+            }
+            Err(err) => {
+                s.toast = err;
+                s.toast_until = now_ms() + 3000;
+            }
+        });
+    });
+}
+
+fn post_creator_action(s: &mut AppState, body: serde_json::Value, ok_toast: &str) {
+    if s.demo {
+        s.toast = "演示数据不会提交创作。".into();
+        s.toast_until = now_ms() + 2400;
+        return;
+    }
+    let Some(handle) = s.handle.clone() else { return };
+    let server = s.server.clone();
+    let home = s.home.clone();
+    let toast = ok_toast.to_string();
+    s.toast = "正在提交创作…".into();
+    s.toast_until = now_ms() + 4000;
+    std::thread::spawn(move || {
+        let jar = CookieJar::load(&cookie_path(&home));
+        let result = (|| {
+            let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
+            let db = Db::open(&home).map_err(|e| e.to_string())?;
+            sync::post_creator(&mut client, &db, &body)
+        })();
+        handle.update(move |s, _| match result {
+            Ok(state) => {
+                s.creator = state;
+                s.composer_open = false;
+                s.approve_task.clear();
+                s.toast = toast;
+                s.toast_until = now_ms() + 2400;
+            }
+            Err(err) => {
+                s.toast = err;
+                s.toast_until = now_ms() + 3200;
+            }
+        });
+    });
+}
+
+fn save_composer_idea(s: &mut AppState) {
+    let angle = s.composer_angle.text.trim().to_string();
+    if angle.is_empty() {
+        s.toast = "请填写创作角度。".into();
+        s.toast_until = now_ms() + 2400;
+        return;
+    }
+    let id = if s.composer_id.is_empty() { None } else { Some(s.composer_id.as_str()) };
+    let body = crate::creator::save_idea_body(
+        id,
+        &s.composer_items,
+        &s.composer_snaps,
+        &s.composer_topic,
+        &angle,
+        s.composer_label.text.trim(),
+        &s.composer_ref,
+        &s.composer_platforms,
+        &s.composer_style,
+    );
+    post_creator_action(s, body, "已存入思路池");
+}
+
+fn launch_composer_tasks(s: &mut AppState) {
+    let angle = s.composer_angle.text.trim().to_string();
+    if angle.is_empty() || s.composer_platforms.is_empty() {
+        s.toast = "请填写角度并选择平台。".into();
+        s.toast_until = now_ms() + 2400;
+        return;
+    }
+    let platforms = s.composer_platforms.clone();
+    let title = s.composer_title.text.trim().to_string();
+    let style = s.composer_style.clone();
+    let items = s.composer_items.clone();
+    let snaps = s.composer_snaps.clone();
+    let idea_ids = if s.composer_id.is_empty() { Vec::new() } else { vec![s.composer_id.clone()] };
+    if s.demo {
+        s.toast = "演示数据不会提交创作。".into();
+        s.toast_until = now_ms() + 2400;
+        return;
+    }
+    let Some(handle) = s.handle.clone() else { return };
+    let server = s.server.clone();
+    let home = s.home.clone();
+    std::thread::spawn(move || {
+        let jar = CookieJar::load(&cookie_path(&home));
+        let result = (|| {
+            let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
+            let db = Db::open(&home).map_err(|e| e.to_string())?;
+            let mut last = None;
+            for platform in platforms {
+                let body = crate::creator::create_task_body(&title, &platform, &style, &angle, &items, &snaps, &idea_ids);
+                last = Some(sync::post_creator(&mut client, &db, &body)?);
+            }
+            last.ok_or_else(|| "没有创建任务".to_string())
+        })();
+        handle.update(move |s, _| match result {
+            Ok(state) => {
+                s.creator = state;
+                s.composer_open = false;
+                s.page = Page::Creator;
+                s.creator_tab = 1;
+                s.toast = "已发起创作".into();
+                s.toast_until = now_ms() + 2400;
+            }
+            Err(err) => {
+                s.toast = err;
+                s.toast_until = now_ms() + 3200;
+            }
+        });
+    });
+}
+
+fn composer_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
+    let mut body = col().gap(8.0);
+    body = body.child(text(format!("已附素材 {} 篇", s.composer_snaps.len())).font(meta_style()).color(k.c.text_muted));
+    for snap in s.composer_snaps.iter().take(6) {
+        body = body.child(text(snap.title.clone()).font(meta_style()).color(k.c.text_weak).wrap());
+    }
+    let related: Vec<_> = s
+        .creator
+        .ideas
+        .iter()
+        .filter(|idea| !s.composer_ref.is_empty() && idea.r#ref == s.composer_ref && idea.status == "pooled")
+        .cloned()
+        .collect();
+    for idea in related {
+        let id = idea.id.clone();
+        let label = if idea.label.is_empty() { idea.angle.clone() } else { idea.label.clone() };
+        body = body.child(
+            text(format!("已有角度 · {label}"))
+                .font(meta_style())
+                .color(k.c.text_accent)
+                .on_press(move |s: &mut AppState| edit_idea(s, &id)),
+        );
+    }
+    body = body
+        .child(text("角度简称").font(meta_style()).color(k.c.text_strong))
+        .child(TextInput::new(&s.composer_label).label("角度简称").placeholder("可选").width(None).on_edit(|s: &mut AppState| &mut s.composer_label).build(k))
+        .child(text("创作角度 / 想法").font(meta_style()).color(k.c.text_strong))
+        .child(TextInput::new(&s.composer_angle).label("创作角度 / 想法").placeholder("写下这篇要怎么写").width(None).on_edit(|s: &mut AppState| &mut s.composer_angle).build(k))
+        .child(text("任务标题").font(meta_style()).color(k.c.text_strong))
+        .child(TextInput::new(&s.composer_title).label("任务标题").placeholder("可选").width(None).on_edit(|s: &mut AppState| &mut s.composer_title).build(k));
+    let mut chips = row().gap(6.0);
+    for platform in crate::creator::PLATFORMS {
+        let name = (*platform).to_string();
+        let on = s.composer_platforms.iter().any(|p| p == platform);
+        chips = chips.child(
+            Button::new(*platform)
+                .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    if let Some(at) = s.composer_platforms.iter().position(|p| p == &name) {
+                        s.composer_platforms.remove(at);
+                    } else {
+                        s.composer_platforms.push(name.clone());
+                    }
+                })
+                .build(k),
+        );
+    }
+    body = body.child(chips);
+    let mut styles = row().gap(6.0);
+    for style in crate::creator::STYLES {
+        let name = (*style).to_string();
+        let on = s.composer_style == *style;
+        styles = styles.child(
+            Button::new(*style)
+                .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| s.composer_style = name.clone())
+                .build(k),
+        );
+    }
+    body = body.child(styles).child(
+        row()
+            .gap(8.0)
+            .child(Button::new("存入思路池").variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(|s: &mut AppState| save_composer_idea(s)).build(k))
+            .child(Button::new("发起创作").variant(ButtonVariant::Contrast).control_size(ControlSize::Small).on_press(|s: &mut AppState| launch_composer_tasks(s)).build(k))
+            .child(Button::new("取消").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(|s: &mut AppState| s.composer_open = false).build(k)),
+    );
+    Dialog::new("creator-composer", "创作")
+        .description("先存思路，或直接发起创作任务。")
+        .open(true)
+        .fit()
+        .width(560.0)
+        .body_padded(true)
+        .body_scrollable(true)
+        .on_close(|s: &mut AppState| s.composer_open = false)
+        .child(body)
+        .build(k, overlays);
+}
+
+fn approve_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
+    let platform = s
+        .creator
+        .tasks
+        .iter()
+        .find(|t| t.id == s.approve_task)
+        .map(|t| t.platform.clone())
+        .unwrap_or_default();
+    let body = col().gap(10.0).child(
+        text(format!("确认直接发布到 {platform} 吗？发出后 Creator 会立刻对外发布，无法在这里撤回"))
+            .font(body_style())
+            .color(k.c.text_strong)
+            .wrap(),
+    ).child(
+        row()
+            .gap(8.0)
+            .child(Button::new("确认发布").variant(ButtonVariant::Contrast).control_size(ControlSize::Small).on_press(|s: &mut AppState| {
+                let id = s.approve_task.clone();
+                let rating = s.creator.tasks.iter().find(|t| t.id == id).filter(|t| t.platform == "Letterboxd").map(|_| s.creator_rating);
+                if let Some(rating) = rating {
+                    if !crate::creator::valid_letterboxd_rating(rating) {
+                        s.toast = "Letterboxd 评分需为 0.5 到 5.0，步长 0.5。".into();
+                        s.toast_until = now_ms() + 2800;
+                        return;
+                    }
+                }
+                let mut body = serde_json::json!({"action":"approve_publish","taskId": id});
+                if let Some(rating) = rating {
+                    body["rating"] = serde_json::json!(rating);
+                }
+                post_creator_action(s, body, "已提交发布");
+            }).build(k))
+            .child(Button::new("取消").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(|s: &mut AppState| s.approve_task.clear()).build(k)),
+    );
+    Dialog::new("creator-approve", "确认发布")
+        .open(true)
+        .fit()
+        .width(480.0)
+        .body_padded(true)
+        .on_close(|s: &mut AppState| s.approve_task.clear())
+        .child(body)
+        .build(k, overlays);
+}
+
+fn creator_view(s: &AppState, k: &Kit) -> El {
+    if s.creator_forbidden && !s.demo {
+        return col().padding(24.0).child(text("创作仅管理员可用。").font(body_style()).color(k.c.text_weak));
+    }
+    let tabs = ["思路池", "进行中", "已发布"];
+    let mut root = col().w_full().grow(1.0).min_h(0.0).gap(10.0).px(24.0).child(
+        row()
+            .gap(8.0)
+            .child(SegmentedControl::new(&tabs, Some(s.creator_tab as usize)).on_pick(|s: &mut AppState, i, _| s.creator_tab = i as u8).build(k))
+            .child(Button::new("刷新").variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(|s: &mut AppState| refresh_creator(s)).build(k)),
+    );
+    let mut list = col().gap(10.0).w_full();
+    match s.creator_tab {
+        0 => {
+            if !s.creator_selected.is_empty() {
+                list = list.child(
+                    Button::new("用所选思路发起创作")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| launch_selected_ideas(s))
+                        .build(k),
+                );
+            }
+            list = list.child(
+                TextInput::new(&s.pool_filter)
+                    .label("筛选思路")
+                    .placeholder("筛选角度或简称")
+                    .width(Some(280.0))
+                    .on_edit(|s: &mut AppState| &mut s.pool_filter)
+                    .build(k),
+            );
+            let needle = s.pool_filter.text.trim().to_string();
+            for idea in s.creator.ideas.iter().filter(|idea| {
+                idea.status == "pooled"
+                    && (needle.is_empty()
+                        || idea.angle.contains(&needle)
+                        || idea.label.contains(&needle)
+                        || idea.topic.contains(&needle))
+            }) {
+                let id = idea.id.clone();
+                let selected = s.creator_selected.contains(&idea.id);
+                let edit_id = idea.id.clone();
+                let launch_id = idea.id.clone();
+                let archive_id = idea.id.clone();
+                let delete_id = idea.id.clone();
+                list = list.child(
+                    col()
+                        .gap(6.0)
+                        .padding(12.0)
+                        .radius(12.0)
+                        .fill(card_fill(s, k))
+                        .border(1.0, hairline(s, k))
+                        .child(text(if idea.label.is_empty() { idea.angle.clone() } else { format!("{} · {}", idea.label, idea.angle) }).font(body_style()).color(k.c.text_strong).wrap())
+                        .child(text(idea.platforms.join(" · ")).font(meta_style()).color(k.c.text_muted))
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .child(Button::new(if selected { "已选" } else { "选择" }).variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(move |s: &mut AppState| {
+                                    if !s.creator_selected.insert(id.clone()) {
+                                        s.creator_selected.remove(&id);
+                                    }
+                                }).build(k))
+                                .child(Button::new("编辑").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |s: &mut AppState| edit_idea(s, &edit_id)).build(k))
+                                .child(Button::new("发起创作").variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(move |s: &mut AppState| {
+                                    s.creator_selected.clear();
+                                    s.creator_selected.insert(launch_id.clone());
+                                    launch_selected_ideas(s);
+                                }).build(k))
+                                .child(Button::new("归档").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |s: &mut AppState| {
+                                    post_creator_action(s, serde_json::json!({"action":"archive_idea","id": archive_id}), "已归档");
+                                }).build(k))
+                                .child(Button::new("删除").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |s: &mut AppState| {
+                                    post_creator_action(s, serde_json::json!({"action":"delete_idea","id": delete_id}), "已删除思路");
+                                }).build(k)),
+                        ),
+                );
+            }
+        }
+        1 => {
+            for task in s.creator.tasks.iter().filter(|t| crate::creator::task_is_active(&t.status)) {
+                list = list.child(task_card(s, k, task, true));
+            }
+        }
+        _ => {
+            for task in s.creator.tasks.iter().filter(|t| t.status == "published" || t.status == "canceled") {
+                list = list.child(task_card(s, k, task, false));
+            }
+        }
+    }
+    root = root.child(col().key("creator-scroll").grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list));
+    root
+}
+
+fn launch_selected_ideas(s: &mut AppState) {
+    let ideas: Vec<_> = s.creator.ideas.iter().filter(|idea| s.creator_selected.contains(&idea.id)).cloned().collect();
+    if ideas.is_empty() {
+        return;
+    }
+    let mut item_ids = Vec::new();
+    let mut snaps = Vec::new();
+    let mut platforms = Vec::new();
+    for idea in &ideas {
+        for id in &idea.item_ids {
+            if !item_ids.contains(id) {
+                item_ids.push(id.clone());
+            }
+        }
+        for snap in &idea.item_snapshots {
+            if !snaps.iter().any(|s: &crate::creator::ItemSnapshot| s.id == snap.id) {
+                snaps.push(snap.clone());
+            }
+        }
+        for platform in &idea.platforms {
+            if !platforms.contains(platform) {
+                platforms.push(platform.clone());
+            }
+        }
+    }
+    if platforms.is_empty() {
+        platforms.push("小红书".into());
+    }
+    let angle = ideas.iter().map(|idea| idea.angle.as_str()).collect::<Vec<_>>().join("；");
+    let style = ideas[0].style.clone();
+    let idea_ids: Vec<String> = ideas.iter().map(|idea| idea.id.clone()).collect();
+    s.composer_platforms = platforms;
+    s.composer_style = if style.is_empty() { "纸面志".into() } else { style };
+    s.composer_items = item_ids;
+    s.composer_snaps = snaps;
+    s.composer_id = idea_ids.first().cloned().unwrap_or_default();
+    s.composer_angle = TextEdit::new(&angle);
+    s.composer_title = TextEdit::default();
+    s.composer_open = true;
+}
+
+fn task_card(s: &AppState, k: &Kit, task: &crate::creator::Task, active: bool) -> El {
+    let mut card = col()
+        .gap(6.0)
+        .padding(12.0)
+        .radius(12.0)
+        .fill(card_fill(s, k))
+        .border(1.0, hairline(s, k))
+        .child(text(format!("{} · {}", crate::creator::task_status_label(&task.status), task.platform)).font(meta_style()).color(k.c.text_accent))
+        .child(text(if task.title.is_empty() { task.angle.clone() } else { task.title.clone() }).font(body_style()).color(k.c.text_strong).wrap())
+        .child(text(format!("{} · {}", task.style, task.angle)).font(meta_style()).color(k.c.text_muted).wrap());
+    if !task.item_snapshots.is_empty() {
+        let titles = task.item_snapshots.iter().map(|snap| snap.title.as_str()).collect::<Vec<_>>().join(" · ");
+        card = card.child(text(titles).font(meta_style()).color(k.c.text_weak).wrap());
+    }
+    if !task.webhook_status.is_empty() {
+        card = card.child(text(format!("Webhook {}", task.webhook_status)).font(meta_style()).color(k.c.text_muted));
+    }
+    if !task.draft_title.is_empty() {
+        card = card.child(text(task.draft_title.clone()).font(title_style()).color(k.c.text_strong).wrap());
+    }
+    if !task.draft_summary.is_empty() {
+        card = card.child(text(task.draft_summary.clone()).font(body_style()).color(k.c.text_weak).wrap());
+    }
+    if !task.draft_body.is_empty() {
+        let id = task.id.clone();
+        let open = s.expanded_drafts.contains(&task.id);
+        card = card.child(
+            text(if open { "收起正文" } else { "展开正文" })
+                .font(meta_style())
+                .color(k.c.text_accent)
+                .on_press(move |s: &mut AppState| {
+                    if !s.expanded_drafts.insert(id.clone()) {
+                        s.expanded_drafts.remove(&id);
+                    }
+                }),
+        );
+        if open {
+            card = card.child(text(task.draft_body.clone()).font(body_style()).color(k.c.text_weak).wrap());
+        }
+    }
+    for image in &task.draft_images {
+        let caption = if image.alt.is_empty() { image.url.clone() } else { image.alt.clone() };
+        if !caption.is_empty() {
+            card = card.child(text(caption).font(meta_style()).color(k.c.text_muted).wrap());
+        }
+    }
+    if !task.draft_tags.is_empty() {
+        card = card.child(text(task.draft_tags.join(" · ")).font(meta_style()).color(k.c.text_muted));
+    }
+    if active && crate::creator::can_approve(&task.status) {
+        if task.platform == "Letterboxd" {
+            let mut stars = row().gap(4.0);
+            for step in 1..=10 {
+                let rating = step as f64 * 0.5;
+                let on = (s.creator_rating - rating).abs() < 0.01;
+                stars = stars.child(
+                    Button::new(&format!("{rating}"))
+                        .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| s.creator_rating = rating)
+                        .build(k),
+                );
+            }
+            card = card.child(stars);
+        }
+        let approve_id = task.id.clone();
+        let cancel_id = task.id.clone();
+        let revise_id = task.id.clone();
+        card = card
+            .child(text("修改意见").font(meta_style()).color(k.c.text_strong))
+            .child(TextInput::new(&s.revision_edit).label("修改意见").placeholder("写下要改的地方").width(None).on_edit(|s: &mut AppState| &mut s.revision_edit).build(k))
+            .child(
+                row()
+                    .gap(6.0)
+                    .child(Button::new("确认发布 →").variant(ButtonVariant::Contrast).control_size(ControlSize::Small).on_press(move |s: &mut AppState| s.approve_task = approve_id.clone()).build(k))
+                    .child(Button::new("提交修改").variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(move |s: &mut AppState| {
+                        let text = s.revision_edit.text.trim().to_string();
+                        if text.is_empty() {
+                            s.toast = "请填写修改意见。".into();
+                            s.toast_until = now_ms() + 2200;
+                            return;
+                        }
+                        post_creator_action(s, serde_json::json!({"action":"submit_revision","id": revise_id, "text": text}), "已提交修改");
+                    }).build(k))
+                    .child(Button::new("取消任务").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |s: &mut AppState| {
+                        post_creator_action(s, serde_json::json!({"action":"update_task","id": cancel_id, "patch": {"status":"canceled"}}), "已取消任务");
+                    }).build(k)),
+            );
+    }
+    if !active {
+        if !task.published_url.is_empty() {
+            let url = task.published_url.clone();
+            card = card.child(
+                Button::new("查看已发布 ↗")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| request_open_external(s, &url, "查看已发布"))
+                    .build(k),
+            );
+        }
+        let delete_id = task.id.clone();
+        card = card.child(
+            Button::new("删除")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    post_creator_action(s, serde_json::json!({"action":"delete_task","id": delete_id}), "已删除任务");
+                })
+                .build(k),
+        );
+    }
+    card
+}
+
+fn scene_creator_view(s: &mut AppState) {
+    scene_feed(s);
+    s.role = "admin".into();
+    s.creator = crate::creator::demo_state();
+    s.page = Page::Creator;
+    s.creator_tab = 1;
+}
+
+fn scene_creator_composer(s: &mut AppState) {
+    scene_feed(s);
+    s.role = "admin".into();
+    s.creator = crate::creator::demo_state();
+    s.page = Page::Reader;
+    s.open_id = s.items.first().map(|it| it.id.clone()).unwrap_or_default();
+    open_item_composer(s);
 }
 
 fn format_bytes(n: u64) -> String {
@@ -4210,6 +4897,14 @@ pub(crate) fn apply_command(s: &mut AppState, command: Command) -> bool {
                 cancel_external_open(s);
                 return true;
             }
+            if !s.approve_task.is_empty() {
+                s.approve_task.clear();
+                return true;
+            }
+            if s.composer_open {
+                s.composer_open = false;
+                return true;
+            }
             if s.lightbox.is_some() {
                 s.lightbox = None;
                 return true;
@@ -4442,6 +5137,8 @@ pub fn run() {
             ("offline", scene_offline),
             ("topics", scene_topics),
             ("settings", scene_settings),
+            ("creator-view", scene_creator_view),
+            ("creator-composer", scene_creator_composer),
             ("external-prompt", scene_external_prompt),
             ("shortcuts", scene_shortcuts),
             ("real-reader-01", scene_real_reader_01),
