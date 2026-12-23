@@ -124,6 +124,17 @@ pub fn parse_people_value(v: &Value) -> Result<PeopleDoc, String> {
     Ok(doc)
 }
 
+pub fn feed_id(item: &PeopleItem) -> String {
+    if !item.fid.is_empty() {
+        return item.fid.clone();
+    }
+    let raw = item.in_feed.trim();
+    if let Some(rest) = raw.strip_prefix("#read=") {
+        return rest.split('&').next().unwrap_or("").to_string();
+    }
+    String::new()
+}
+
 impl PeopleDoc {
     pub fn filtered_items(&self, topic: &str, person: &str) -> Vec<&PeopleItem> {
         self.items

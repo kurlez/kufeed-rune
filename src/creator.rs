@@ -127,9 +127,56 @@ fn str_field(v: &Value, key: &str) -> String {
 }
 
 fn i64_field(v: &Value, key: &str) -> i64 {
-    v.get(key)
-        .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|n| n as i64)))
-        .unwrap_or(0)
+    let Some(x) = v.get(key) else { return 0 };
+    if let Some(n) = x.as_i64() {
+        return n;
+    }
+    if let Some(n) = x.as_f64() {
+        return n as i64;
+    }
+    if let Some(s) = x.as_str() {
+        if let Ok(n) = s.parse::<i64>() {
+            return n;
+        }
+        if let Some(ms) = parse_iso_ms(s) {
+            return ms;
+        }
+    }
+    0
+}
+
+fn parse_iso_ms(s: &str) -> Option<i64> {
+    // Backend timestamps are ISO-8601, e.g. 2026-12-20T01:25:15.123Z.
+    let s = s.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let year: i32 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: u32 = s.get(11..13)?.parse().ok()?;
+    let min: u32 = s.get(14..16)?.parse().ok()?;
+    let sec: u32 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    Some(((days * 86400) + hour as i64 * 3600 + min as i64 * 60 + sec as i64) * 1000)
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era as i64 * 146097 + doe as i64 - 719468)
+}
+
+pub fn item_id_ok(id: &str) -> bool {
+    let n = id.len();
+    (4..=48).contains(&n) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn string_list(v: &Value, key: &str) -> Vec<String> {
@@ -432,6 +479,13 @@ mod tests {
         assert!(body["idea"].get("id").is_none());
         let task = create_task_body("标题", "X", "纯文字", "角度", &[], &[], &["idea-demo".into()]);
         assert_eq!(task["platform"], "X");
+        let iso = parse_creator_state(
+            r#"{"ideas":[{"id":"idea1","createdAt":"2026-12-20T01:25:15.000Z","angle":"角度","status":"pooled"}],"tasks":[],"webhookConfigured":false}"#,
+        )
+        .unwrap();
+        assert!(iso.ideas[0].created_at > 1_700_000_000_000);
+        assert!(item_id_ok("e8facf02c1"));
+        assert!(!item_id_ok("ab"));
     }
 
     #[test]

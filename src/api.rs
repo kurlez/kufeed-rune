@@ -382,7 +382,7 @@ pub fn looks_like_image(bytes: &[u8], content_type: &str) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) mod mock {
+pub mod mock {
     use super::*;
     use std::collections::HashMap;
     use std::io::{Read, Write};

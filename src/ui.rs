@@ -109,7 +109,13 @@ pub struct AppState {
     restore_y: Option<f32>,
     last_progress_save: i64,
     syncing: bool,
-    last_sync_try: f64,
+    last_sync_try: i64,
+    caching: bool,
+    cache_done: usize,
+    cache_total: usize,
+    composer_error: String,
+    reader_from_people: bool,
+    deep_only: bool,
     comments_open: bool,
     toc_open: bool,
     lightbox: Option<(String, String)>,
@@ -198,7 +204,13 @@ impl AppState {
             restore_y: None,
             last_progress_save: 0,
             syncing: false,
-            last_sync_try: 0.0,
+            last_sync_try: 0,
+            caching: false,
+            cache_done: 0,
+            cache_total: 0,
+            composer_error: String::new(),
+            reader_from_people: false,
+            deep_only: false,
             comments_open: false,
             toc_open: false,
             lightbox: None,
@@ -473,8 +485,8 @@ fn poll(s: &mut AppState, now: f64, _tx: &mut Tx) -> bool {
         }
         maybe_auto_read(s, stamp);
     }
-    if s.signed_in && !s.syncing && now - s.last_sync_try > 60.0 {
-        s.last_sync_try = now;
+    let _ = now;
+    if s.signed_in && !s.syncing && !s.caching && now_ms() - s.last_sync_try > 5 * 60 * 1000 {
         start_sync(s, false);
         return true;
     }
@@ -945,10 +957,7 @@ fn opinions_view(s: &AppState, k: &Kit) -> El {
     }
     views = views.child(text("观点列表").font(title_style()).color(k.c.text_strong));
     for item in s.people.filtered_items(&s.people_topic, &s.people_person) {
-        let fid = item.fid.clone();
-        let url = item.url.clone();
-        let press_url = url.clone();
-        let in_feed = s.items.iter().any(|it| it.id == fid);
+        let press_url = item.url.clone();
         views = views.child(
             col()
                 .w_full()
@@ -957,19 +966,15 @@ fn opinions_view(s: &AppState, k: &Kit) -> El {
                 .radius(12.0)
                 .fill(card_fill(s, k))
                 .border(1.0, hairline(s, k))
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    if in_feed && !fid.is_empty() {
-                        open_article(s, &fid, tx);
-                    } else if !press_url.is_empty() {
-                        request_open_external(s, &press_url, "观点来源");
+                .on_press({
+                    let item_id = item.id.clone();
+                    let feed = crate::people::feed_id(item);
+                    move |s: &mut AppState, tx: &mut Tx| {
+                        open_people_item(s, &item_id, &feed, &press_url, tx);
                     }
                 })
                 .child(
-                    text(if in_feed || url.is_empty() {
-                        item.title.clone()
-                    } else {
-                        format!("{} ↗", item.title)
-                    })
+                    text(item.title.clone())
                     .font(title_style())
                     .color(k.c.text_strong)
                     .wrap(),
@@ -984,7 +989,19 @@ fn opinions_view(s: &AppState, k: &Kit) -> El {
                     .font(meta_style())
                     .color(k.c.text_muted),
                 )
-                .child(text(item.gist.clone()).font(body_style()).color(k.c.text_weak).wrap().max_lines(2)),
+                .child(text(item.gist.clone()).font(body_style()).color(k.c.text_weak).wrap().max_lines(2))
+                .child({
+                    let url = item.url.clone();
+                    if url.is_empty() {
+                        el().h(0.0)
+                    } else {
+                        Button::new("原文 ↗")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut AppState| request_open_external(s, &url, "观点原文"))
+                            .build(k)
+                    }
+                }),
         );
     }
     col()
@@ -1064,9 +1081,10 @@ fn lightbox_overlay(s: &AppState, k: &Kit) -> El {
 
 fn link_label(s: &AppState) -> String {
     match s.link {
+        Link::Online if s.caching => format!("缓存正文 {}/{}", s.cache_done, s.cache_total),
         Link::Online => "已同步".into(),
         Link::Offline => "离线缓存".into(),
-        Link::Syncing => "正在同步".into(),
+        Link::Syncing => "正在同步目录".into(),
     }
 }
 
@@ -1112,6 +1130,7 @@ fn nav_item(
             }
             if page == Page::Creator {
                 refresh_creator(s);
+                cache_creator_images(s);
             }
             s.shortcuts_open = false;
         })
@@ -1338,6 +1357,13 @@ fn feed_view(s: &AppState, k: &Kit) -> El {
                         .items_center()
                         .child(filters)
                         .child(
+                            Button::new(if s.deep_only { "已深挖 · 开" } else { "已深挖" })
+                                .variant(if s.deep_only { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                                .control_size(ControlSize::Small)
+                                .on_press(|s: &mut AppState| s.deep_only = !s.deep_only)
+                                .build(k),
+                        )
+                        .child(
                             Button::new(if s.hide_read { "显示已读" } else { "隐藏已读" })
                                 .variant(ButtonVariant::Neutral)
                                 .control_size(ControlSize::Small)
@@ -1563,6 +1589,13 @@ fn topic_feed_card(s: &AppState, topic_id: &str, items: &[String]) -> El {
         .child(inner)
 }
 
+fn item_dd(it: &Item) -> i64 {
+    serde_json::from_str::<serde_json::Value>(&it.raw)
+        .ok()
+        .and_then(|v| v.get("dd").and_then(|x| x.as_i64().or_else(|| x.as_u64().map(|n| n as i64))))
+        .unwrap_or(0)
+}
+
 fn visible_ids(s: &AppState) -> Vec<String> {
     let q = s.search.text.trim().to_lowercase();
     let bookmarked: HashSet<String> = s
@@ -1609,11 +1642,17 @@ fn visible_ids(s: &AppState) -> Vec<String> {
                 if s.hide_read && read && s.filter != Filter::Bookmarked {
                     return false;
                 }
+                if s.deep_only && item_dd(it) <= 0 {
+                    return false;
+                }
                 return true;
             }
             match s.filter {
                 Filter::Bookmarked if !bookmarked.contains(&it.id) => return false,
                 _ => {}
+            }
+            if s.deep_only && item_dd(it) <= 0 {
+                return false;
             }
             if let Some(hits) = &search_hits {
                 return hits.contains(&it.id);
@@ -1905,7 +1944,7 @@ fn reader_tab_keys(s: &AppState) -> Vec<String> {
             }
         }
     }
-    for tab in ["sum", "full", "web"] {
+    for tab in ["sum", "full", "web", "zh"] {
         if s.docs.contains_key(&(s.open_id.clone(), tab.into())) && !keys.iter().any(|k| k == tab) {
             keys.push(tab.into());
         }
@@ -1922,7 +1961,9 @@ fn reader_tab_keys(s: &AppState) -> Vec<String> {
 }
 
 fn reader_tab_labels(keys: &[String]) -> Vec<&'static str> {
-    keys.iter().map(|k| crate::model::tab_label(k)).collect()
+    keys.iter()
+        .map(|k| if k == "zh" { "中文译文" } else { crate::model::tab_label(k) })
+        .collect()
 }
 
 fn reader_surface(s: &AppState, k: &Kit) -> Color {
@@ -1936,7 +1977,11 @@ fn reader_surface(s: &AppState, k: &Kit) -> Color {
 
 fn reader_view(s: &AppState, k: &Kit) -> El {
     let item = s.items.iter().find(|it| it.id == s.open_id);
-    let title = item.map(|it| it.title.clone()).unwrap_or_else(|| "文章".into());
+    let people_item = s.people.items.iter().find(|it| it.id == s.open_id);
+    let title = item
+        .map(|it| it.title.clone())
+        .or_else(|| people_item.map(|it| it.title.clone()))
+        .unwrap_or_else(|| "文章".into());
     let tab_keys = reader_tab_keys(s);
     let tab_key = tab_keys
         .get(s.reader_tab)
@@ -1955,7 +2000,10 @@ fn reader_view(s: &AppState, k: &Kit) -> El {
     let no_reader = item.map(|it| !it.has_reader() && tab_keys.is_empty()).unwrap_or(false);
     let show_title = true;
     let _ = body_starts_with_title;
-    let url = item.map(|it| it.url.clone()).unwrap_or_default();
+    let url = item
+        .map(|it| it.url.clone())
+        .or_else(|| people_item.map(|it| it.url.clone()))
+        .unwrap_or_default();
     let source = item.map(|it| it.source.clone()).unwrap_or_default();
     let date = item.map(|it| it.date.clone()).unwrap_or_default();
     let category = item.map(|it| it.category.clone()).unwrap_or_default();
@@ -1995,7 +2043,8 @@ fn reader_view(s: &AppState, k: &Kit) -> El {
                         .shortcut("Esc")
                         .on_press(|s: &mut AppState| {
                             persist_progress(s);
-                            s.page = Page::Feed;
+                            s.page = if s.reader_from_people { Page::Opinions } else { Page::Feed };
+                            s.reader_from_people = false;
                         })
                         .build(k),
                 )
@@ -2035,6 +2084,13 @@ fn reader_view(s: &AppState, k: &Kit) -> El {
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut AppState| open_item_composer(s))
+                        .build(k),
+                )
+                .child(
+                    Button::new("译成中文")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| translate_open_article(s))
                         .build(k),
                 )
                 .child(
@@ -3463,6 +3519,62 @@ fn edit_idea(s: &mut AppState, id: &str) {
     s.composer_title = TextEdit::new(&idea.label);
 }
 
+fn cache_creator_images(s: &mut AppState) {
+    if s.demo || headless_capture() {
+        return;
+    }
+    let mut urls = Vec::new();
+    for task in &s.creator.tasks {
+        if !task.cover_thumb_url.is_empty() {
+            urls.push(absolute_url(&s.server, &task.cover_thumb_url));
+        }
+        for image in &task.draft_images {
+            if !image.url.is_empty() {
+                urls.push(absolute_url(&s.server, &image.url));
+            }
+        }
+    }
+    if urls.is_empty() {
+        return;
+    }
+    let Some(handle) = s.handle.clone() else { return };
+    let server = s.server.clone();
+    let home = s.home.clone();
+    let image_max = s.image_max;
+    std::thread::spawn(move || {
+        let jar = CookieJar::load(&cookie_path(&home));
+        if let (Ok(mut client), Ok(db)) = (Client::new(server, jar), Db::open(&home)) {
+            for url in urls {
+                let _ = sync::fetch_image(&mut client, &db, &url, image_max);
+            }
+        }
+        handle.update(|s, _| load_creator_disk_images(s));
+    });
+}
+
+fn load_creator_disk_images(s: &mut AppState) {
+    let Some(cache) = s.cache.as_ref() else { return };
+    let Ok(db) = Db::open(&s.home) else { return };
+    let mut urls = Vec::new();
+    for task in &s.creator.tasks {
+        if !task.cover_thumb_url.is_empty() {
+            urls.push(absolute_url(&s.server, &task.cover_thumb_url));
+        }
+        for image in &task.draft_images {
+            urls.push(absolute_url(&s.server, &image.url));
+        }
+    }
+    for url in urls {
+        let key = fnv_key(&url);
+        if let Ok(Some(file)) = db.touch_image(&key) {
+            if let Ok(bytes) = std::fs::read(file) {
+                let img = cache.load(bytes);
+                s.images.insert(url, img);
+            }
+        }
+    }
+}
+
 fn refresh_creator(s: &mut AppState) {
     if s.demo || headless_capture() || !s.signed_in {
         return;
@@ -3481,6 +3593,8 @@ fn refresh_creator(s: &mut AppState) {
             Ok(state) => {
                 s.creator = state;
                 s.creator_forbidden = false;
+                cache_creator_images(s);
+                load_creator_disk_images(s);
             }
             Err(err) if err.contains("管理员") => {
                 s.creator_forbidden = true;
@@ -3512,31 +3626,42 @@ fn post_creator_action(s: &mut AppState, body: serde_json::Value, ok_toast: &str
         let result = (|| {
             let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
             let db = Db::open(&home).map_err(|e| e.to_string())?;
-            sync::post_creator(&mut client, &db, &body)
+            let state = sync::post_creator(&mut client, &db, &body)?;
+            let _ = client.jar.save(&cookie_path(&home));
+            Ok::<_, String>(state)
         })();
         handle.update(move |s, _| match result {
             Ok(state) => {
                 s.creator = state;
                 s.composer_open = false;
+                s.composer_error.clear();
                 s.approve_task.clear();
                 s.toast = toast;
                 s.toast_until = now_ms() + 2400;
+                cache_creator_images(s);
             }
             Err(err) => {
+                s.composer_error = err.clone();
                 s.toast = err;
-                s.toast_until = now_ms() + 3200;
+                s.toast_until = now_ms() + 4200;
             }
         });
     });
 }
 
+fn composed_angle(s: &AppState) -> String {
+    s.composer_angle.text.trim().to_string()
+}
+
 fn save_composer_idea(s: &mut AppState) {
-    let angle = s.composer_angle.text.trim().to_string();
-    if angle.is_empty() {
-        s.toast = "请填写创作角度。".into();
+    let angle = composed_angle(s);
+    if angle.is_empty() && s.composer_items.is_empty() {
+        s.composer_error = "至少写一句角度，或附上一篇素材。".into();
+        s.toast = s.composer_error.clone();
         s.toast_until = now_ms() + 2400;
         return;
     }
+    s.composer_error.clear();
     let id = if s.composer_id.is_empty() { None } else { Some(s.composer_id.as_str()) };
     let body = crate::creator::save_idea_body(
         id,
@@ -3553,12 +3678,14 @@ fn save_composer_idea(s: &mut AppState) {
 }
 
 fn launch_composer_tasks(s: &mut AppState) {
-    let angle = s.composer_angle.text.trim().to_string();
-    if angle.is_empty() || s.composer_platforms.is_empty() {
-        s.toast = "请填写角度并选择平台。".into();
+    let angle = composed_angle(s);
+    if (angle.is_empty() && s.composer_items.is_empty()) || s.composer_platforms.is_empty() {
+        s.composer_error = "请附上素材或写下角度，并选择平台。".into();
+        s.toast = s.composer_error.clone();
         s.toast_until = now_ms() + 2400;
         return;
     }
+    s.composer_error.clear();
     let platforms = s.composer_platforms.clone();
     let title = s.composer_title.text.trim().to_string();
     let style = s.composer_style.clone();
@@ -3578,11 +3705,23 @@ fn launch_composer_tasks(s: &mut AppState) {
         let result = (|| {
             let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
             let db = Db::open(&home).map_err(|e| e.to_string())?;
+            let mut idea_ids = idea_ids;
+            if idea_ids.is_empty() && (!angle.is_empty() || !items.is_empty()) {
+                let saved = sync::post_creator(
+                    &mut client,
+                    &db,
+                    &crate::creator::save_idea_body(None, &items, &snaps, "", &angle, "", "", &platforms, &style),
+                )?;
+                if let Some(idea) = saved.ideas.first() {
+                    idea_ids.push(idea.id.clone());
+                }
+            }
             let mut last = None;
             for platform in platforms {
                 let body = crate::creator::create_task_body(&title, &platform, &style, &angle, &items, &snaps, &idea_ids);
                 last = Some(sync::post_creator(&mut client, &db, &body)?);
             }
+            let _ = client.jar.save(&cookie_path(&home));
             last.ok_or_else(|| "没有创建任务".to_string())
         })();
         handle.update(move |s, _| match result {
@@ -3595,8 +3734,9 @@ fn launch_composer_tasks(s: &mut AppState) {
                 s.toast_until = now_ms() + 2400;
             }
             Err(err) => {
+                s.composer_error = err.clone();
                 s.toast = err;
-                s.toast_until = now_ms() + 3200;
+                s.toast_until = now_ms() + 4200;
             }
         });
     });
@@ -3604,6 +3744,9 @@ fn launch_composer_tasks(s: &mut AppState) {
 
 fn composer_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
     let mut body = col().gap(8.0);
+    if !s.composer_error.is_empty() {
+        body = body.child(text(s.composer_error.clone()).font(body_style()).color(k.c.warning.fg).wrap());
+    }
     body = body.child(text(format!("已附素材 {} 篇", s.composer_snaps.len())).font(meta_style()).color(k.c.text_muted));
     for snap in s.composer_snaps.iter().take(6) {
         body = body.child(text(snap.title.clone()).font(meta_style()).color(k.c.text_weak).wrap());
@@ -3900,10 +4043,32 @@ fn task_card(s: &AppState, k: &Kit, task: &crate::creator::Task, active: bool) -
             card = card.child(text(task.draft_body.clone()).font(body_style()).color(k.c.text_weak).wrap());
         }
     }
-    for image in &task.draft_images {
-        let caption = if image.alt.is_empty() { image.url.clone() } else { image.alt.clone() };
-        if !caption.is_empty() {
-            card = card.child(text(caption).font(meta_style()).color(k.c.text_muted).wrap());
+    if !task.draft_images.is_empty() {
+        let mut strip = row().gap(8.0).flex_wrap();
+        for image in &task.draft_images {
+            let url = absolute_url(&s.server, &image.url);
+            if let Some(img) = s.images.get(&url).or_else(|| s.images.get(&image.url)) {
+                let open_key = url.clone();
+                let caption = image.alt.clone();
+                strip = strip.child(
+                    el()
+                        .w(148.0)
+                        .h(96.0)
+                        .radius(8.0)
+                        .pixels_fit(img.pixels(), SurfaceFit::Fit)
+                        .on_press(move |s: &mut AppState| s.lightbox = Some((open_key.clone(), caption.clone()))),
+                );
+            } else {
+                let caption = if image.alt.is_empty() { "配图加载中".to_string() } else { image.alt.clone() };
+                strip = strip.child(text(caption).font(meta_style()).color(k.c.text_muted).wrap());
+            }
+        }
+        card = card.child(strip);
+    }
+    if !task.cover_thumb_url.is_empty() {
+        let url = absolute_url(&s.server, &task.cover_thumb_url);
+        if let Some(img) = s.images.get(&url).or_else(|| s.images.get(&task.cover_thumb_url)) {
+            card = card.child(el().w(220.0).h(124.0).radius(8.0).pixels_fit(img.pixels(), SurfaceFit::Fit));
         }
     }
     if !task.draft_tags.is_empty() {
@@ -4001,7 +4166,133 @@ fn format_bytes(n: u64) -> String {
     }
 }
 
+fn open_people_item(s: &mut AppState, item_id: &str, feed: &str, url: &str, tx: &mut Tx) {
+    s.reader_from_people = true;
+    if !feed.is_empty() && s.items.iter().any(|it| it.id == feed) {
+        open_article(s, feed, tx);
+        s.reader_from_people = true;
+        return;
+    }
+    if !feed.is_empty() {
+        open_article(s, feed, tx);
+        s.reader_from_people = true;
+        return;
+    }
+    s.open_id = item_id.to_string();
+    s.page = Page::Reader;
+    s.reader_tab = 0;
+    if let Some(item) = s.people.items.iter().find(|it| it.id == item_id) {
+        if !item.gist.is_empty() {
+            s.docs.insert((item_id.to_string(), "sum".into()), format!("<p>{}</p>", item.gist));
+        }
+    }
+    if let Ok(db) = Db::open(&s.home) {
+        if let Ok(docs) = db.load_documents_for(item_id) {
+            s.docs.extend(docs);
+        }
+    }
+    fetch_people_article(s, item_id, url);
+}
+
+fn fetch_people_article(s: &mut AppState, id: &str, url: &str) {
+    if s.demo || url.is_empty() {
+        return;
+    }
+    let Some(handle) = s.handle.clone() else { return };
+    let id = id.to_string();
+    let url = url.to_string();
+    let server = s.server.clone();
+    let home = s.home.clone();
+    let image_max = s.image_max;
+    std::thread::spawn(move || {
+        let jar = CookieJar::load(&cookie_path(&home));
+        let result = (|| {
+            let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
+            let db = Db::open(&home).map_err(|e| e.to_string())?;
+            if db.document(&id, "web").ok().flatten().is_none() {
+                sync::fetch_external_article(&mut client, &db, &id, &url, image_max)?;
+            }
+            Ok::<_, String>(())
+        })();
+        handle.update(move |s, _| {
+            if let Ok(db) = Db::open(&s.home) {
+                if let Ok(docs) = db.load_documents_for(&s.open_id) {
+                    s.docs.extend(docs);
+                }
+            }
+            if let Err(err) = result {
+                s.toast = format!("{err}。可点「原网页」打开。");
+                s.toast_until = now_ms() + 4200;
+            }
+        });
+    });
+}
+
+fn translate_open_article(s: &mut AppState) {
+    if s.demo {
+        s.toast = "演示数据不调用翻译。".into();
+        s.toast_until = now_ms() + 2200;
+        return;
+    }
+    let keys = reader_tab_keys(s);
+    let tab = keys.get(s.reader_tab).cloned().unwrap_or_else(|| "web".into());
+    let body = s.docs.get(&(s.open_id.clone(), tab)).cloned().unwrap_or_default();
+    let plain = crate::html::extract_plain_html_text(&body);
+    if plain.trim().is_empty() {
+        s.toast = "这篇还没有可翻译的正文。".into();
+        s.toast_until = now_ms() + 2400;
+        return;
+    }
+    let Some(handle) = s.handle.clone() else { return };
+    let id = s.open_id.clone();
+    let server = s.server.clone();
+    let home = s.home.clone();
+    s.toast = "正在翻译…".into();
+    s.toast_until = now_ms() + 8000;
+    std::thread::spawn(move || {
+        let jar = CookieJar::load(&cookie_path(&home));
+        let result = (|| {
+            let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
+            let paras: Vec<String> = plain
+                .split('\n')
+                .map(str::trim)
+                .filter(|p| p.chars().count() > 1)
+                .take(16)
+                .map(|p| p.chars().take(1800).collect())
+                .collect();
+            let out = sync::translate_texts(&mut client, &paras)?;
+            let zh = out.into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+            if zh.trim().is_empty() {
+                return Err("翻译没有返回正文".into());
+            }
+            let db = Db::open(&home).map_err(|e| e.to_string())?;
+            let html = zh
+                .split("\n\n")
+                .map(|p| format!("<p>{}</p>", p.replace('<', "&lt;")))
+                .collect::<String>();
+            db.put_document(&id, "zh", &html).map_err(|e| e.to_string())?;
+            Ok::<_, String>(())
+        })();
+        handle.update(move |s, _| match result {
+            Ok(()) => {
+                if let Ok(db) = Db::open(&s.home) {
+                    if let Ok(docs) = db.load_documents_for(&s.open_id) {
+                        s.docs.extend(docs);
+                    }
+                }
+                s.toast = "已译成中文".into();
+                s.toast_until = now_ms() + 2200;
+            }
+            Err(err) => {
+                s.toast = err;
+                s.toast_until = now_ms() + 3600;
+            }
+        });
+    });
+}
+
 fn open_article(s: &mut AppState, id: &str, tx: &mut Tx) {
+    s.reader_from_people = false;
     s.open_id = id.to_string();
     s.page = Page::Reader;
     s.reader_tab = 0;
@@ -4337,17 +4628,30 @@ fn start_sync(s: &mut AppState, precache_now: bool) {
     let image_max = s.image_max;
     let precache_n = s.precache_n as usize;
     let auto = s.auto_precache || precache_now;
+    s.last_sync_try = now_ms();
+    let prefer = {
+        let mut ids = visible_ids(s);
+        if !s.open_id.is_empty() {
+            ids.insert(0, s.open_id.clone());
+        }
+        ids.truncate(16);
+        ids
+    };
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
         let outcome = (|| {
-            let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
+            let mut client = Client::new(server.clone(), jar).map_err(|e| e.to_string())?;
             let db = Db::open(&home).map_err(|e| e.to_string())?;
-            let outcome = sync::sync_all(&mut client, &db, precache_n, image_max, auto);
+            let outcome = sync::sync_all(&mut client, &db, precache_n, image_max, false);
             let _ = client.jar.save(&cookie_path(&home));
             Ok::<_, String>(outcome)
         })();
+        let handle_bg = handle.clone();
+        let home_bg = home.clone();
+        let server_bg = server.clone();
         handle.update(move |s, _| {
             s.syncing = false;
+            s.last_sync_try = now_ms();
             match outcome {
                 Ok(out) if out.unauthorized => {
                     s.signed_in = false;
@@ -4368,10 +4672,59 @@ fn start_sync(s: &mut AppState, precache_now: bool) {
                         reload_db(s, &db);
                     }
                     load_disk_images(s);
+                    if auto && out.online {
+                        start_reading_cache(s, prefer, precache_n);
+                    }
                 }
                 Err(err) => {
                     s.link = Link::Offline;
                     s.status = format!("离线：{err}");
+                }
+            }
+        });
+        let _ = (handle_bg, home_bg, server_bg);
+    });
+}
+
+fn start_reading_cache(s: &mut AppState, prefer: Vec<String>, limit: usize) {
+    if s.demo || s.caching {
+        return;
+    }
+    let Some(handle) = s.handle.clone() else { return };
+    s.caching = true;
+    s.cache_done = 0;
+    s.cache_total = limit;
+    s.status = format!("正在按阅读顺序缓存正文 0/{limit}");
+    let server = s.server.clone();
+    let home = s.home.clone();
+    let image_max = s.image_max;
+    std::thread::spawn(move || {
+        let jar = CookieJar::load(&cookie_path(&home));
+        let result = (|| {
+            let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
+            let db = Db::open(&home).map_err(|e| e.to_string())?;
+            let progress = handle.clone();
+            sync::precache_reading_order(&mut client, &db, &prefer, limit, image_max, |done, total, _| {
+                progress.update(move |s, _| {
+                    s.cache_done = done;
+                    s.cache_total = total;
+                    s.status = format!("正在按阅读顺序缓存正文 {done}/{total}");
+                });
+            })
+        })();
+        handle.update(move |s, _| {
+            s.caching = false;
+            match result {
+                Ok(done) => {
+                    s.cache_done = done;
+                    s.status = format!("已同步 · 正文 {done}/{} ", s.cache_total);
+                    if let Ok(db) = Db::open(&s.home) {
+                        reload_db(s, &db);
+                    }
+                    load_disk_images(s);
+                }
+                Err(err) => {
+                    s.status = format!("目录已同步，正文缓存未完成：{err}");
                 }
             }
         });

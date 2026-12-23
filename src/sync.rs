@@ -238,7 +238,8 @@ pub fn sync_all(
         let _ = pull_creator(client, db);
     }
     if do_precache {
-        let _ = precache_stats(client, db, precache_n, image_max, &mut stats);
+        let prefer = Vec::new();
+        let _ = precache_reading_order(client, db, &prefer, precache_n, image_max, |_, _, _| {});
     } else {
         let _ = cache_posters(client, db, 12, image_max, &mut stats);
     }
@@ -366,8 +367,17 @@ pub fn post_creator(client: &mut Client, db: &Db, body: &serde_json::Value) -> R
     if resp.status >= 400 {
         return Err(crate::model::error_message(&resp.body).unwrap_or_else(|| format!("创作操作失败（{}）", resp.status)));
     }
-    let state = crate::creator::parse_creator_state(&resp.body)?;
-    db.set_meta("creator_state", &resp.body).map_err(|e| e.to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&resp.body).map_err(|e| e.to_string())?;
+    if value.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        return Err(crate::model::error_message(&resp.body).unwrap_or_else(|| "创作操作失败".into()));
+    }
+    let state = crate::creator::parse_creator_value(&value)?;
+    let cached = serde_json::json!({
+        "ideas": value.get("ideas").cloned().unwrap_or(serde_json::json!([])),
+        "tasks": value.get("tasks").cloned().unwrap_or(serde_json::json!([])),
+        "webhookConfigured": value.get("webhookConfigured").and_then(|v| v.as_bool()).unwrap_or(false),
+    });
+    db.set_meta("creator_state", &cached.to_string()).map_err(|e| e.to_string())?;
     Ok(state)
 }
 
@@ -1085,6 +1095,169 @@ fn cache_posters(
     Ok(())
 }
 
+/// Open item first, then the visible list, then unread items in feed order, then the rest.
+pub fn reading_order_ids(
+    items: &[crate::model::Item],
+    read: &std::collections::HashMap<String, crate::model::ReadRec>,
+    prefer: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in prefer {
+        if !id.is_empty() && seen.insert(id.clone()) {
+            out.push(id.clone());
+        }
+    }
+    for unread_only in [true, false] {
+        for item in items {
+            let is_read = read.get(&item.id).map(|r| r.read).unwrap_or(false);
+            if unread_only == is_read {
+                continue;
+            }
+            if seen.insert(item.id.clone()) {
+                out.push(item.id.clone());
+            }
+        }
+    }
+    out
+}
+
+pub fn precache_reading_order(
+    client: &mut Client,
+    db: &Db,
+    prefer: &[String],
+    limit: usize,
+    image_max: u64,
+    mut on_progress: impl FnMut(usize, usize, &str),
+) -> Result<usize, String> {
+    let items = db.load_items().map_err(|e| e.to_string())?;
+    let read = db.load_read().unwrap_or_default();
+    let mut ids = reading_order_ids(&items, &read, prefer);
+    if limit > 0 && ids.len() > limit {
+        ids.truncate(limit);
+    }
+    let total = ids.len();
+    let mut done = 0usize;
+    let _ = precache_shards(client, db, &ids);
+    for id in &ids {
+        on_progress(done, total, id);
+        let had = ["sum", "full", "web"]
+            .iter()
+            .any(|tab| db.document(id, tab).ok().flatten().is_some());
+        if had {
+            done += 1;
+            continue;
+        }
+        if fetch_article(client, db, id, image_max).is_ok() {
+            done += 1;
+        }
+    }
+    on_progress(done, total, "");
+    let _ = db.set_meta("precache_done", &done.to_string());
+    let _ = db.set_meta(
+        "precache_status",
+        &format!("已按阅读顺序缓存 {done}/{total} 篇"),
+    );
+    Ok(done)
+}
+
+pub fn fetch_external_article(client: &mut Client, db: &Db, id: &str, url: &str, image_max: u64) -> Result<(), String> {
+    if db.document(id, "web").ok().flatten().is_some() || db.document(id, "full").ok().flatten().is_some() {
+        return Ok(());
+    }
+    let resp = client.call("GET", url, None).map_err(|e| e.to_string())?;
+    if resp.status >= 400 {
+        return Err(format!("原文返回 {}", resp.status));
+    }
+    let html = extract_article_html(&resp.body, url);
+    if crate::html::extract_plain_html_text(&html).chars().count() < 80 {
+        return Err("原文站点没有给出可阅读的正文".into());
+    }
+    db.put_document(id, "web", &html).map_err(|e| e.to_string())?;
+    let _ = image_max;
+    Ok(())
+}
+
+fn extract_article_html(html: &str, base: &str) -> String {
+    let doc = scraper::Html::parse_document(html);
+    let selectors = ["article", "main", "[role=main]", ".post-content", ".article", "#content"];
+    let mut best = String::new();
+    for sel in selectors {
+        if let Ok(selector) = scraper::Selector::parse(sel) {
+            if let Some(node) = doc.select(&selector).next() {
+                let inner = node.inner_html();
+                if inner.len() > best.len() {
+                    best = inner;
+                }
+            }
+        }
+    }
+    if best.len() < 200 {
+        if let Ok(selector) = scraper::Selector::parse("body") {
+            if let Some(node) = doc.select(&selector).next() {
+                best = node.inner_html();
+            }
+        }
+    }
+    let cleaned = strip_noise(&best);
+    absolutize_refs(&cleaned, base)
+}
+
+fn strip_noise(html: &str) -> String {
+    let mut out = html.to_string();
+    for tag in ["script", "style", "noscript", "iframe"] {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let open = format!("<{tag}");
+            let close = format!("</{tag}>");
+            let Some(start) = lower.find(&open) else { break };
+            let Some(rel) = lower[start..].find(&close) else { break };
+            let end = start + rel + close.len();
+            out.replace_range(start..end, "");
+        }
+    }
+    out
+}
+
+fn absolutize_refs(html: &str, base: &str) -> String {
+    let Ok(base) = url::Url::parse(base) else { return html.to_string() };
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some(at) = rest.find("src=\"") {
+        out.push_str(&rest[..at + 5]);
+        rest = &rest[at + 5..];
+        let Some(end) = rest.find('"') else { break };
+        let src = &rest[..end];
+        let abs = base.join(src).map(|u| u.to_string()).unwrap_or_else(|_| src.to_string());
+        out.push_str(&abs);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn translate_texts(client: &mut Client, texts: &[String]) -> Result<Vec<Option<String>>, String> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for chunk in texts.chunks(8) {
+        let body = serde_json::json!({ "texts": chunk });
+        let resp = client
+            .call("POST", "/api/state?p=translate", Some(body.to_string().as_bytes()))
+            .map_err(|e| e.to_string())?;
+        if resp.status >= 400 {
+            return Err(crate::model::error_message(&resp.body).unwrap_or_else(|| format!("翻译失败（{}）", resp.status)));
+        }
+        let v: serde_json::Value = serde_json::from_str(&resp.body).map_err(|e| e.to_string())?;
+        let arr = v.get("out").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+        for item in arr {
+            out.push(item.as_str().map(|s| s.to_string()));
+        }
+    }
+    Ok(out)
+}
+
 pub fn precache(client: &mut Client, db: &Db, n: usize, image_max: u64) -> Result<usize, String> {
     let mut stats = SyncStats::default();
     precache_stats(client, db, n, image_max, &mut stats)
@@ -1156,6 +1329,19 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&p);
         p
+    }
+
+    #[test]
+    fn reading_order_puts_open_and_unread_first() {
+        let items = vec![
+            crate::model::Item { id: "read1".into(), ..crate::model::Item::default() },
+            crate::model::Item { id: "unread1".into(), ..crate::model::Item::default() },
+            crate::model::Item { id: "unread2".into(), ..crate::model::Item::default() },
+        ];
+        let mut read = std::collections::HashMap::new();
+        read.insert("read1".into(), crate::model::ReadRec { read: true, at: 1, how: "manual".into(), dirty: false });
+        let order = reading_order_ids(&items, &read, &["unread2".into()]);
+        assert_eq!(order, vec!["unread2", "unread1", "read1"]);
     }
 
     #[test]
@@ -1455,6 +1641,126 @@ mod tests {
         let third = sync_all(&mut client, &db, 0, 1024 * 1024, false);
         assert_eq!(third.stats.added, 1, "{}", third.message);
         assert_eq!(db.load_items().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn creator_actions_roundtrip_against_mock_contract() {
+        use crate::api::mock::{spawn, HttpResp};
+        use crate::creator::{create_task_body, save_idea_body, ItemSnapshot};
+        let state = std::sync::Arc::new(std::sync::Mutex::new(serde_json::json!({
+            "ideas": [],
+            "tasks": [],
+            "webhookConfigured": true
+        })));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let state_h = state.clone();
+        let seen_h = seen.clone();
+        let server = spawn(move |req| {
+            if req.path.starts_with("/api/state?p=creator") && req.method == "GET" {
+                return HttpResp::json(200, &state_h.lock().unwrap().to_string());
+            }
+            if req.path.starts_with("/api/state?p=creator") && req.method == "POST" {
+                let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or(serde_json::json!({}));
+                let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                seen_h.lock().unwrap().push(action.clone());
+                let mut doc = state_h.lock().unwrap();
+                match action.as_str() {
+                    "save_idea" => {
+                        let mut stored = body.get("idea").cloned().unwrap_or(serde_json::json!({}));
+                        stored["id"] = serde_json::json!("i1");
+                        stored["status"] = serde_json::json!("pooled");
+                        stored["createdAt"] = serde_json::json!("2026-12-20T01:25:15.000Z");
+                        doc["ideas"] = serde_json::json!([stored]);
+                    }
+                    "create_task" => {
+                        doc["tasks"] = serde_json::json!([{
+                            "id": "t1",
+                            "title": "样例",
+                            "platform": "Letterboxd",
+                            "style": "纸面志",
+                            "angle": "从一个数字讲起",
+                            "status": "review",
+                            "draftTitle": "草稿标题",
+                            "draftBody": "草稿正文",
+                            "draftImages": [{"url": "https://example.test/cover.png", "alt": "封面"}],
+                            "coverThumbUrl": "https://example.test/cover.png",
+                            "createdAt": "2026-12-20T01:26:00.000Z"
+                        }]);
+                    }
+                    "submit_revision" => doc["tasks"][0]["status"] = serde_json::json!("revising"),
+                    "approve_publish" => {
+                        doc["tasks"][0]["status"] = serde_json::json!("publishing");
+                        doc["tasks"][0]["rating"] = body.get("rating").cloned().unwrap_or(serde_json::json!(null));
+                    }
+                    "update_task" => doc["tasks"][0]["status"] = serde_json::json!("canceled"),
+                    "delete_task" => doc["tasks"] = serde_json::json!([]),
+                    "archive_idea" => doc["ideas"][0]["status"] = serde_json::json!("archived"),
+                    "delete_idea" => doc["ideas"] = serde_json::json!([]),
+                    _ => return HttpResp::json(400, r#"{"error":"unknown action"}"#),
+                }
+                let mut out = doc.clone();
+                out["ok"] = serde_json::json!(true);
+                return HttpResp::json(200, &out.to_string());
+            }
+            HttpResp::json(404, r#"{"error":"not found"}"#)
+        });
+        let home = tmp();
+        let db = Db::open(&home).unwrap();
+        let mut client = Client::new(server.url.clone(), CookieJar::default()).unwrap();
+        assert!(pull_creator(&mut client, &db).unwrap().ideas.is_empty());
+        let snap = ItemSnapshot {
+            id: "e8facf02c1".into(),
+            title: "样例".into(),
+            source: "links".into(),
+            url: "https://example.test/a".into(),
+            date: "2026-12-18".into(),
+            topic: String::new(),
+        };
+        let saved = post_creator(
+            &mut client,
+            &db,
+            &save_idea_body(None, &["e8facf02c1".into()], &[snap.clone()], "", "从一个数字讲起", "反差", "item:e8facf02c1", &["Letterboxd".into()], "纸面志"),
+        )
+        .unwrap();
+        assert_eq!(saved.ideas.len(), 1);
+        assert!(saved.ideas[0].created_at > 0);
+        let created = post_creator(
+            &mut client,
+            &db,
+            &create_task_body("样例", "Letterboxd", "纸面志", "从一个数字讲起", &["e8facf02c1".into()], &[snap], &["i1".into()]),
+        )
+        .unwrap();
+        assert_eq!(created.tasks[0].draft_images[0].alt, "封面");
+        assert_eq!(post_creator(&mut client, &db, &serde_json::json!({"action":"submit_revision","id":"t1","text":"再短一点"})).unwrap().tasks[0].status, "revising");
+        state.lock().unwrap()["tasks"][0]["status"] = serde_json::json!("review");
+        let approved = post_creator(&mut client, &db, &serde_json::json!({"action":"approve_publish","taskId":"t1","rating":4.5})).unwrap();
+        assert_eq!(approved.tasks[0].rating, Some(4.5));
+        assert_eq!(post_creator(&mut client, &db, &serde_json::json!({"action":"update_task","id":"t1","patch":{"status":"canceled"}})).unwrap().tasks[0].status, "canceled");
+        assert!(post_creator(&mut client, &db, &serde_json::json!({"action":"delete_task","id":"t1"})).unwrap().tasks.is_empty());
+        assert_eq!(post_creator(&mut client, &db, &serde_json::json!({"action":"archive_idea","id":"i1"})).unwrap().ideas[0].status, "archived");
+        assert!(post_creator(&mut client, &db, &serde_json::json!({"action":"delete_idea","id":"i1"})).unwrap().ideas.is_empty());
+        let actions = seen.lock().unwrap().clone();
+        for need in ["save_idea", "create_task", "submit_revision", "approve_publish", "update_task", "delete_task", "archive_idea", "delete_idea"] {
+            assert!(actions.iter().any(|a| a == need), "missing {need}");
+        }
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn external_article_extracts_main_text() {
+        use crate::api::mock::{spawn, HttpResp};
+        let server = spawn(|_req| HttpResp {
+            status: 200,
+            headers: vec![("content-type".into(), "text/html".into())],
+            body: "<html><body><article><h1>观点标题</h1><p>这是一段足够长的观点正文，用来确认站外文章可以在应用内提取并缓存，而不是只能跳到浏览器里阅读。</p><p>第二段继续说明背景、判断和结论，保证提取结果超过最短正文长度。</p></article></body></html>".as_bytes().to_vec(),
+        });
+        let home = tmp();
+        let db = Db::open(&home).unwrap();
+        let mut client = Client::new(server.url.clone(), CookieJar::default()).unwrap();
+        fetch_external_article(&mut client, &db, "people-1", &server.url, 1024 * 1024).unwrap();
+        let body = db.document("people-1", "web").unwrap().unwrap();
+        assert!(body.contains("观点正文"), "{body}");
         let _ = std::fs::remove_dir_all(home);
     }
 }
