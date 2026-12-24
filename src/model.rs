@@ -52,6 +52,7 @@ pub struct Item {
     pub topic_ids: Vec<String>,
     pub raw: String,
     pub read_tabs: Vec<String>,
+    pub deep_dive: bool,
     pub rt: i64,
     pub comments: Option<FeaturedComments>,
     pub hn: String,
@@ -90,6 +91,7 @@ impl Default for Item {
             topic_ids: Vec::new(),
             raw: "{}".into(),
             read_tabs: Vec::new(),
+            deep_dive: false,
             rt: 0,
             comments: None,
             hn: String::new(),
@@ -359,6 +361,10 @@ fn string_list(v: &Value, key: &str) -> Vec<String> {
 }
 
 pub fn parse_item(v: &Value) -> Option<Item> {
+    parse_stored_item(v, None)
+}
+
+pub(crate) fn parse_stored_item(v: &Value, raw: Option<&str>) -> Option<Item> {
     let id = str_field(v, &["id"]);
     if id.is_empty() {
         return None;
@@ -389,8 +395,9 @@ pub fn parse_item(v: &Value) -> Option<Item> {
         themes: string_list(v, "themes"),
         tags: string_list(v, "tags"),
         topic_ids,
-        raw: v.to_string(),
+        raw: raw.map(str::to_owned).unwrap_or_else(|| v.to_string()),
         read_tabs: string_list(v, "read"),
+        deep_dive: v.get("dd").is_some_and(|d| d.as_u64().unwrap_or(0) > 0 || d == true),
         rt: v.get("rt").and_then(Value::as_i64).unwrap_or(0),
         comments: parse_comments(v.get("comments")),
         hn: str_field(v, &["hn"]),
@@ -401,12 +408,7 @@ pub fn parse_item(v: &Value) -> Option<Item> {
         raw_url: str_field(v, &["rawUrl", "raw_url"]),
         weread: str_field(v, &["weread"]),
         mp: str_field(v, &["mp"]),
-        play_id: v
-            .get("play")
-            .and_then(|p| p.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+        play_id: v.get("play").and_then(|p| p.get("id")).and_then(Value::as_str).unwrap_or("").to_string(),
     })
 }
 

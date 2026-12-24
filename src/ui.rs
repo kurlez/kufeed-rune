@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use rune::{
-    col, el, icon, row, text, App, AppHandle, AppSpec, Color, ColorScheme, Cx, El, GrowthSpec, Icon,
+    col, el, icon, row, text, App, AppHandle, AppSpec, Color, ColorScheme, Cx, El, GrowthSpec,
     Image, ImageCache, Key, KeyEvent, ScrollPos, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx,
     Waker,
 };
@@ -13,6 +13,22 @@ use rune_kit::{
 };
 
 use crate::keys::{self, Command};
+
+mod caching;
+use caching::{start_reader_sync, start_reading_cache, Jobs};
+mod feed;
+use feed::{shell, feed_view, visible_ids, search_changed};
+mod library;
+use library::{done_view, opinions_view};
+mod navigation;
+mod posters;
+mod profiles;
+use posters::warm_posters;
+mod reading;
+use reading::{persist_progress, back_from_reader, list_ids, open_article, reader_step, switch_reader_tab, Reading};
+
+mod todo;
+use todo::{open_todo, todo_ids, todo_view, toggle_bookmark, toggle_bookmark_id, TodoFilter};
 
 use crate::api::{CookieJar, Client};
 use crate::demo;
@@ -85,6 +101,7 @@ pub struct AppState {
     username: TextEdit,
     password: TextEdit,
     search: TextEdit,
+    search_results: feed::Search,
     server_edit: TextEdit,
     precache_edit: TextEdit,
     image_max_edit: TextEdit,
@@ -94,8 +111,12 @@ pub struct AppState {
     topics: Vec<Topic>,
     read: HashMap<String, ReadRec>,
     todos: Vec<TodoItem>,
+    todo_filter: TodoFilter,
     docs: HashMap<(String, String), String>,
     images: HashMap<String, Image>,
+    loading_images: HashSet<String>,
+    reader_images: HashSet<String>,
+    posters: posters::Posters,
     cache: Option<ImageCache>,
     handle: Option<AppHandle<AppState>>,
     home: PathBuf,
@@ -114,15 +135,20 @@ pub struct AppState {
     cache_done: usize,
     cache_total: usize,
     composer_error: String,
-    reader_from_people: bool,
+    reading: Reading,
+    reader_loading: bool,
+    session_id: u64,
     deep_only: bool,
     comments_open: bool,
     toc_open: bool,
+    reader_options_open: bool,
+    reader_header_height: f32,
+    reader_html: std::cell::RefCell<Option<(String, String)>>,
     lightbox: Option<(String, String)>,
     reader_font: u8,
     reader_theme: String,
     reader_opened_at: i64,
-    precache_all: bool,
+    jobs: Jobs,
     toc_active: String,
     people: PeopleDoc,
     people_topic: String,
@@ -180,6 +206,7 @@ impl AppState {
             username: TextEdit::default(),
             password: TextEdit::default(),
             search: TextEdit::default(),
+            search_results: feed::Search::default(),
             server_edit: TextEdit::new(DEFAULT_SERVER),
             precache_edit: TextEdit::new("30"),
             image_max_edit: TextEdit::new("500"),
@@ -189,8 +216,12 @@ impl AppState {
             topics: Vec::new(),
             read: HashMap::new(),
             todos: Vec::new(),
+            todo_filter: TodoFilter::All,
             docs: HashMap::new(),
             images: HashMap::new(),
+            loading_images: HashSet::new(),
+            reader_images: HashSet::new(),
+            posters: posters::Posters::default(),
             cache: None,
             handle: None,
             home: app_home(),
@@ -209,15 +240,20 @@ impl AppState {
             cache_done: 0,
             cache_total: 0,
             composer_error: String::new(),
-            reader_from_people: false,
+            reading: Reading::default(),
+            reader_loading: false,
+            session_id: 0,
             deep_only: false,
             comments_open: false,
             toc_open: false,
+            reader_options_open: false,
+            reader_header_height: 0.0,
+            reader_html: std::cell::RefCell::default(),
             lightbox: None,
             reader_font: 1,
             reader_theme: "paper".into(),
             reader_opened_at: 0,
-            precache_all: false,
+            jobs: Jobs::default(),
             toc_active: String::new(),
             people: PeopleDoc::default(),
             people_topic: String::new(),
@@ -264,64 +300,52 @@ pub fn boot() -> AppState {
         s.status = "演示数据".into();
         return s;
     }
-    s.home = app_home();
     s.cache_edit = TextEdit::new(s.home.to_string_lossy().to_string());
-    if let Ok(db) = Db::open(&s.home) {
-        s.reader_font = db.meta("reader_font").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(1);
-        s.reader_theme = db.meta("reader_theme").ok().flatten().unwrap_or_else(|| "paper".into());
-        s.hide_read = db.meta("hide_read").ok().flatten().as_deref() != Some("0");
-        s.confirm_external = db.meta("confirm_external").ok().flatten().as_deref() != Some("0");
-        if s.hide_read {
-            s.filter = Filter::Unread;
+    if let Ok(db) = profiles::open_current(&s.home) {
+        s.home.clone_from(&db.home);
+        load_preferences(&mut s, &db);
+        if !CookieJar::load(&cookie_path(&s.home)).is_empty() {
+            s.signed_in = true;
+            s.page = Page::Feed;
+            s.username_label = db.meta("username").ok().flatten().unwrap_or_default();
+            s.link = Link::Syncing;
+            s.status = "正在恢复会话".into();
+            reload_db(&mut s, &db);
+        } else if let Some(server) = db.meta("login_server").ok().flatten().filter(|s| !s.is_empty()) {
+            s.server_edit = TextEdit::new(&server);
+            s.server = server;
         }
-        if let Ok(Some(server)) = db.meta("server") {
-            if !server.is_empty() {
-                if let Some(migrated) = migrate_legacy_default_server(&server) {
-                    s.server = migrated;
-                    let _ = db.set_meta("server", &s.server);
-                } else {
-                    s.server = server;
-                }
-            }
-        }
-        s.server_edit = TextEdit::new(&s.server);
-        s.dark = db.meta("dark").ok().flatten().as_deref() == Some("1");
-        if let Ok(Some(n)) = db.meta("precache_n") {
-            s.precache_n = n.parse().unwrap_or(DEFAULT_PRECACHE);
-        }
-        s.precache_edit = TextEdit::new(s.precache_n.to_string());
-        s.auto_precache = db.meta("auto_precache").ok().flatten().as_deref() != Some("0");
-        if let Ok(Some(n)) = db.meta("image_max") {
-            s.image_max = n.parse().unwrap_or(DEFAULT_IMAGE_MAX);
-        }
-        s.image_max_edit = TextEdit::new((s.image_max / (1024 * 1024)).max(1).to_string());
-        reload_db(&mut s, &db);
-        s.image_usage = db.image_usage().unwrap_or(0);
-    }
-    let jar = CookieJar::load(&cookie_path(&s.home));
-    if !jar.is_empty() && !s.items.is_empty() {
-        s.signed_in = true;
-        s.page = Page::Feed;
-        s.username_label = db_user(&s.home);
-        s.link = Link::Syncing;
-        s.status = "正在恢复会话".into();
-    } else if !jar.is_empty() {
-        s.signed_in = true;
-        s.page = Page::Feed;
-        s.link = Link::Syncing;
-        s.status = "正在恢复会话".into();
     }
     s
 }
 
-fn db_user(home: &PathBuf) -> String {
-    Db::open(home)
-        .ok()
-        .and_then(|db| db.meta("username").ok().flatten())
-        .unwrap_or_default()
+fn load_preferences(s: &mut AppState, db: &Db) {
+    s.reader_font = db.meta("reader_font").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(1);
+    s.reader_theme = db.meta("reader_theme").ok().flatten().unwrap_or_else(|| "paper".into());
+    s.hide_read = db.meta("hide_read").ok().flatten().as_deref() != Some("0");
+    s.confirm_external = db.meta("confirm_external").ok().flatten().as_deref() != Some("0");
+    s.filter = if s.hide_read { Filter::Unread } else { Filter::All };
+    if let Ok(Some(server)) = db.meta("server") {
+        if !server.is_empty() {
+            if let Some(migrated) = migrate_legacy_default_server(&server) {
+                s.server = migrated;
+                let _ = db.set_meta("server", &s.server);
+            } else {
+                s.server = server;
+            }
+        }
+    }
+    s.server_edit = TextEdit::new(&s.server);
+    s.dark = db.meta("dark").ok().flatten().as_deref() == Some("1");
+    s.precache_n =
+        db.meta("precache_n").ok().flatten().and_then(|n| n.parse().ok()).unwrap_or(DEFAULT_PRECACHE).clamp(1, 200);
+    s.precache_edit = TextEdit::new(s.precache_n.to_string());
+    s.auto_precache = db.meta("auto_precache").ok().flatten().as_deref() != Some("0");
+    s.image_max = db.meta("image_max").ok().flatten().and_then(|n| n.parse().ok()).unwrap_or(DEFAULT_IMAGE_MAX);
+    s.image_max_edit = TextEdit::new((s.image_max / (1024 * 1024)).max(1).to_string());
 }
 
-fn cookie_path(home: &PathBuf) -> PathBuf {
+fn cookie_path(home: &std::path::Path) -> PathBuf {
     home.join("session.cookies.json")
 }
 
@@ -340,15 +364,27 @@ fn load_demo(s: &mut AppState) {
 }
 
 fn reload_db(s: &mut AppState, db: &Db) {
+    if let Some((id, tab, pct)) =
+        db.meta("resume_reader").ok().flatten().and_then(|v| serde_json::from_str::<(String, String, u8)>(&v).ok())
+    {
+        s.reading.resume_id = id;
+        s.reading.resume_tab = tab;
+        s.reading.resume_pct = pct;
+    }
+    s.jobs.last_cache = db.meta("precache_status").ok().flatten().unwrap_or_default();
     s.items = db.load_feed_cards().unwrap_or_default();
+    reload_state(s, db);
+}
+
+fn reload_state(s: &mut AppState, db: &Db) {
     s.topics = db.load_topics().unwrap_or_default();
     s.read = db.load_read().unwrap_or_default();
     s.todos = db.load_todos().unwrap_or_default();
-    s.docs = if s.open_id.is_empty() {
-        HashMap::new()
-    } else {
-        db.load_documents_for(&s.open_id).unwrap_or_default()
-    };
+    if !s.open_id.is_empty() {
+        if let Ok(docs) = db.load_documents_for(&s.open_id) {
+            s.docs.extend(docs);
+        }
+    }
     s.image_usage = db.image_usage().unwrap_or(0);
     s.progress = db.load_progress().unwrap_or_default();
     if let Ok(Some(raw)) = db.meta("people_json") {
@@ -424,73 +460,122 @@ fn publish_images(s: &AppState) {
     }
 }
 
-fn load_disk_images(s: &mut AppState) {
-    let Some(cache) = s.cache.as_ref() else { return };
-    let Ok(db) = Db::open(&s.home) else { return };
-    let items = s.items.clone();
-    let wanted: Vec<String> = if s.page == Page::Reader {
-        visible_ids(s)
-    } else {
-        visible_ids(s)
-    };
-    let mut loaded = 0usize;
-    for item in items.iter().filter(|it| wanted.iter().any(|id| id == &it.id) || it.id == s.open_id) {
-        if loaded >= 24 && item.id != s.open_id {
-            continue;
-        }
-        let Some(path) = item.media_path() else { continue };
-        let url = absolute_url(&s.server, path);
-        let key = fnv_key(&url);
-        if let Ok(Some(file)) = db.touch_image(&key) {
-            if let Ok(bytes) = std::fs::read(file) {
-                let img = cache.load(bytes);
-                s.images.insert(url, img);
-                loaded += 1;
-            }
-        }
-    }
-    if !s.open_id.is_empty() {
-        for tab in ["sum", "full", "web"] {
-            if let Some(body) = s.docs.get(&(s.open_id.clone(), tab.into())) {
-                for key in crate::html::parse_html(body).image_keys() {
-                    let url = format!("img:{key}");
-                    let disk = fnv_key(&url);
-                    if let Ok(Some(file)) = db.touch_image(&disk) {
-                        if let Ok(bytes) = std::fs::read(file) {
-                            let img = cache.load(bytes);
-                            s.images.insert(url, img);
-                        }
-                    }
-                }
-            }
-        }
-    }
+fn reset_image_state(s: &mut AppState) {
+    s.posters = posters::Posters::default();
+    s.loading_images.clear();
+    s.reader_images.clear();
+    s.image_dims.clear();
+    s.images.retain(|key, _| key == APP_ICON_KEY);
     publish_images(s);
 }
 
-fn poll(s: &mut AppState, now: f64, _tx: &mut Tx) -> bool {
+fn image_requests(s: &AppState) -> HashMap<String, String> {
+    ["sum", "full", "web", "zh"]
+        .iter()
+        .filter_map(|tab| s.docs.get(&(s.open_id.clone(), (*tab).into())))
+        .flat_map(|body| sync::reader_images(&s.server, body))
+        .collect()
+}
+
+/// True when the current images are already available in memory or on disk.
+/// Read the actual file bytes and update the LRU outside the render thread.
+fn load_disk_images(s: &mut AppState) -> bool {
+    if s.demo || !s.signed_in {
+        return true;
+    }
+    if s.page != Page::Reader {
+        if s.page == Page::Feed {
+            posters::refresh(s);
+        }
+        return true;
+    }
+    let mut wanted = image_requests(s);
+    if s.reader_images.len() > 64 {
+        s.images.retain(|key, _| !s.reader_images.contains(key) || wanted.contains_key(key));
+        s.reader_images.retain(|key| wanted.contains_key(key));
+        s.image_dims.retain(|key, _| wanted.contains_key(&format!("img:{key}")));
+        publish_images(s);
+    }
+    wanted.retain(|key, _| !s.images.contains_key(key) && !s.loading_images.contains(key));
+    if wanted.is_empty() {
+        return true;
+    }
+    let Some(handle) = s.handle.clone() else { return false };
+    let Ok(db) = Db::open(&s.home) else { return false };
+    let mut ready = true;
+    wanted.retain(|_, url| {
+        let cached = db.has_image(&fnv_key(url)).unwrap_or(false);
+        ready &= cached;
+        cached
+    });
+    if !wanted.is_empty() {
+        s.loading_images.extend(wanted.keys().cloned());
+        let revision = s.posters.revision.clone();
+        let open_id = s.open_id.clone();
+        std::thread::spawn(move || {
+            let mut loaded = Vec::new();
+            for (key, url) in wanted {
+                let dimensions = url
+                    .strip_prefix("img:")
+                    .and_then(|id| db.image_index(id).ok().flatten())
+                    .map(|img| (img.width, img.height));
+                let bytes = db.touch_image(&fnv_key(&url)).ok().flatten().and_then(|file| std::fs::read(file).ok());
+                loaded.push((key, bytes, dimensions));
+            }
+            handle.update(move |s, _| {
+                if !s.signed_in || !std::sync::Arc::ptr_eq(&s.posters.revision, &revision) {
+                    return;
+                }
+                let current = (s.open_id != open_id).then(|| image_requests(s));
+                for (key, bytes, dimensions) in loaded {
+                    if !s.loading_images.remove(&key)
+                        || s.page != Page::Reader
+                        || current.as_ref().is_some_and(|wanted| !wanted.contains_key(&key))
+                    {
+                        continue;
+                    }
+                    if let (Some(id), Some(size)) = (key.strip_prefix("img:"), dimensions) {
+                        s.image_dims.insert(id.into(), size);
+                    }
+                    if let (Some(cache), Some(bytes)) = (&s.cache, bytes) {
+                        s.reader_images.insert(key.clone());
+                        s.images.insert(key, cache.load(bytes));
+                    }
+                }
+                publish_images(s);
+            });
+        });
+    }
+    ready
+}
+
+fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
     let math_ready = s.math.changed();
     if s.demo || headless_capture() {
         return math_ready;
     }
-    if !s.toast.is_empty() && now_ms() > s.toast_until {
+    let stamp = now_ms();
+    let toast_done = !s.toast.is_empty() && stamp >= s.toast_until;
+    if toast_done {
         s.toast.clear();
-        return true;
     }
+    let mut changed = toast_done || math_ready;
     if s.page == Page::Reader && !s.open_id.is_empty() {
-        let stamp = now_ms();
-        if stamp - s.last_progress_save > 1500 && s.scroll_d > 0.0 {
+        if stamp - s.last_progress_save >= 1500 && s.scroll_d > 0.0 {
             s.last_progress_save = stamp;
             persist_progress(s);
         }
-        maybe_auto_read(s, stamp);
+        let read = s.read.get(&s.open_id).is_some_and(|r| r.read);
+        if !read {
+            maybe_auto_read(s, stamp);
+            changed |= s.read.get(&s.open_id).is_some_and(|r| r.read);
+        }
     }
-    let _ = now;
-    if s.signed_in && !s.syncing && !s.caching && now_ms() - s.last_sync_try > 5 * 60 * 1000 {
-        start_sync(s, false);
-        return true;
+    changed |= caching::poll_updates(s);
+    if let Some(deadline) = caching::next_deadline(s, stamp) {
+        tx.wake_after(std::time::Duration::from_millis((deadline - stamp).max(1) as u64));
     }
-    math_ready
+    changed
 }
 
 fn kit_of(s: &AppState) -> Kit {
@@ -502,9 +587,9 @@ fn kit_of(s: &AppState) -> Kit {
         }
     } else {
         PaletteSeed {
-            bg: rune::hex("#f3eee6").unwrap_or(rune::Color::WHITE),
-            fg: rune::hex("#241e18").unwrap_or(rune::Color::BLACK),
-            accent: rune::hex("#8f3d2e").unwrap_or(rune::Color::BLACK),
+            bg: rune::hex("#faf8f4").unwrap_or(rune::Color::WHITE),
+            fg: rune::hex("#1b1917").unwrap_or(rune::Color::BLACK),
+            accent: rune::hex("#a62930").unwrap_or(rune::Color::BLACK),
         }
     };
     Kit::from_palette(seed)
@@ -513,6 +598,9 @@ fn kit_of(s: &AppState) -> Kit {
 fn title_style() -> TextStyle {
     TextStyle::new(16.0, 620.0).lh(22.0)
 }
+
+const READER_SERIF: rune::Family =
+    rune::Family::Named("Songti SC, SimSun, Noto Serif CJK SC, Noto Serif SC");
 
 fn reader_title_style() -> TextStyle {
     TextStyle::new(28.0, 650.0).lh(36.0)
@@ -540,17 +628,16 @@ fn reader_heading_style(s: &AppState, level: u8) -> TextStyle {
     } else {
         px + 2.0
     };
-    TextStyle::new(size, 650.0).lh(size * 1.35)
+    TextStyle::new(size, 650.0).family(READER_SERIF).lh(size * 1.35)
 }
 
 fn reader_md_style(s: &AppState, k: &Kit) -> MarkdownStyle {
     let px = reader_px(s);
-    let body = TextStyle::new(px, 400.0).lh(px * 1.7);
     MarkdownStyle::from_kit(k)
-        .body_font(body)
-        .heading_font(1, TextStyle::new(px + 8.0, 650.0).lh((px + 8.0) * 1.3))
-        .heading_font(2, TextStyle::new(px + 4.0, 640.0).lh((px + 4.0) * 1.3))
-        .heading_font(3, TextStyle::new(px + 2.0, 620.0).lh((px + 2.0) * 1.3))
+        .body_font(reader_body_style(s))
+        .heading_font(1, reader_heading_style(s, 1))
+        .heading_font(2, reader_heading_style(s, 2))
+        .heading_font(3, reader_heading_style(s, 3))
         .code_block_font(TextStyle::new((px - 1.0).max(12.0), 400.0).lh(px * 1.5))
 }
 
@@ -566,8 +653,8 @@ fn hairline(s: &AppState, k: &Kit) -> Color {
     }
 }
 
-fn card_fill(s: &AppState, k: &Kit) -> Color {
-    if s.dark {
+fn card_fill(_s: &AppState, k: &Kit) -> Color {
+    if k.dark {
         k.c.layer_01
     } else {
         rune::hex("#fffdf9").unwrap_or(k.c.layer_01)
@@ -584,39 +671,17 @@ fn keycap(label: &str, k: &Kit) -> El {
         .child(text(label.to_string()).font(meta_style()).color(k.c.text_muted))
 }
 
-static ICON_FEED: Icon = Icon {
-    name: "df-feed",
-    view: 16.0,
-    body: r#"<rect x="2.5" y="2.5" width="11" height="11" rx="1.6" stroke="currentColor"/><path d="M5 6H11M5 8.5H11M5 11H8.5" stroke="currentColor" stroke-linecap="round"/>"#,
-};
-static ICON_TOPIC: Icon = Icon {
-    name: "df-topic",
-    view: 16.0,
-    body: r#"<path d="M3 4.5H13M3 8H13M3 11.5H9.5" stroke="currentColor" stroke-linecap="round"/><circle cx="12.2" cy="11.5" r="1.3" fill="currentColor"/>"#,
-};
-static ICON_TODO: Icon = Icon {
-    name: "df-todo",
-    view: 16.0,
-    body: r#"<path d="M4 3.5H12V13L8 10.6L4 13V3.5Z" stroke="currentColor" stroke-linejoin="round"/>"#,
-};
-static ICON_SETTINGS: Icon = Icon {
-    name: "df-settings",
-    view: 16.0,
-    body: r#"<circle cx="8" cy="8" r="2.1" stroke="currentColor"/><path d="M8 2.4V4M8 12V13.6M2.4 8H4M12 8H13.6M4.1 4.1L5.2 5.2M10.8 10.8L11.9 11.9M11.9 4.1L10.8 5.2M5.2 10.8L4.1 11.9" stroke="currentColor" stroke-linecap="round"/>"#,
-};
+
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon-64.png");
 const APP_ICON_KEY: &str = "app://icon";
 
 pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let k = kit_of(s);
-    let body = match s.page {
-        Page::Login => login_view(s, &k),
-        _ => shell(s, &k),
-    };
+    let body = if s.signed_in && s.page != Page::Login { shell(s, &k) } else { login_view(s, &k) };
     let frame = col().w_full().h_full().fill(k.c.page).child(body);
     let mut overlays = Vec::new();
     if s.shortcuts_open {
-        shortcuts_dialog(s, &k, &mut overlays);
+        shortcuts_dialog(&k, &mut overlays);
     }
     if s.pending_external.is_some() {
         external_dialog(s, &k, &mut overlays);
@@ -636,397 +701,6 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     rune_kit::root(frame, overlays)
 }
 
-fn shell(s: &AppState, k: &Kit) -> El {
-    row()
-        .w_full()
-        .h_full()
-        .key_layer(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
-            if s.page == Page::Reader
-                && matches!(ev.key, Key::Tab)
-                && !ev.mods.shift
-                && !tx.text_focused()
-            {
-                let n = reader_tab_keys(s).len().max(1);
-                s.reader_tab = (s.reader_tab + 1) % n;
-                return true;
-            }
-            false
-        })
-        .child(sidebar(s, k))
-        .child(
-            col()
-                .grow(1.0)
-                .min_h(0.0)
-                .h_full()
-                .child(header(s, k))
-                .child(page_body(s, k)),
-        )
-}
-
-fn sidebar(s: &AppState, k: &Kit) -> El {
-    let unread = s
-        .items
-        .iter()
-        .filter(|it| !s.read.get(&it.id).map(|r| r.read).unwrap_or(false))
-        .count();
-    let todos = s.todos.iter().filter(|t| !t.deleted).count();
-    let current = match s.page {
-        Page::Reader => Page::Feed,
-        Page::Topic => Page::Topics,
-        other => other,
-    };
-    col()
-        .w(228.0)
-        .h_full()
-        .fill(if s.dark { k.c.layer_01 } else { rune::hex("#efe8dc").unwrap_or(k.c.layer_01) })
-        .border_sides([0.0, 1.0, 0.0, 0.0], hairline(s, k))
-        .padding(14.0)
-        .gap(6.0)
-        .child(
-            row()
-                .gap(10.0)
-                .items_center()
-                .px(6.0)
-                .py(6.0)
-                .child(app_icon_el(s))
-                .child(
-                    col()
-                        .gap(1.0)
-                        .child(text("每日推荐").font(TextStyle::new(15.0, 650.0).lh(20.0)).color(k.c.text_strong))
-                        .child(text("本地优先阅读").font(meta_style()).color(k.c.text_muted)),
-                ),
-        )
-        .child(el().h(8.0))
-        .child(nav_item(s, k, "全部推荐", &ICON_FEED, Page::Feed, current, Some(unread)))
-        .child(kind_nav(s, k, "文章", "article"))
-        .child(kind_nav(s, k, "视频", "video"))
-        .child(kind_nav(s, k, "播客", "podcast"))
-        .child(kind_nav(s, k, "帖子", "post"))
-        .child(kind_nav(s, k, "在追", "series"))
-        .child(kind_nav(s, k, "读书", "book"))
-        .child(nav_item(s, k, "专题", &ICON_TOPIC, Page::Topics, current, Some(s.topics.len())))
-        .child(nav_item(s, k, "待办 / 收藏", &ICON_TODO, Page::Todo, current, Some(todos)))
-        .child(nav_item(s, k, "已读", &ICON_FEED, Page::Done, current, None))
-        .child(nav_item(s, k, "观点", &ICON_TOPIC, Page::Opinions, current, Some(s.people.people.len())))
-        .child(nav_item(
-            s,
-            k,
-            "创作",
-            &ICON_TODO,
-            Page::Creator,
-            current,
-            Some(
-                s.creator
-                    .tasks
-                    .iter()
-                    .filter(|t| crate::creator::task_is_active(&t.status))
-                    .count(),
-            ),
-        ))
-        .child(nav_item(s, k, "设置", &ICON_SETTINGS, Page::Settings, current, None))
-        .child(el().grow(1.0))
-        .child(
-            col()
-                .gap(8.0)
-                .px(4.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .items_center()
-                        .child(status_dot(s, k))
-                        .child(
-                            text(link_label(s))
-                                .font(meta_style())
-                                .color(k.c.text_weak)
-                                .shrink()
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    text(if s.username_label.is_empty() {
-                        "未登录".to_string()
-                    } else {
-                        s.username_label.clone()
-                    })
-                    .font(meta_style())
-                    .color(k.c.text_muted),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .items_center()
-                        .child(
-                            Button::new("快捷键")
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .leading(icon(&glyphs::KEYBOARD, 14.0).color(k.c.icon_muted))
-                                .on_press(|s: &mut AppState| s.shortcuts_open = !s.shortcuts_open)
-                                .build(k),
-                        )
-                        .child(keycap("?", k)),
-                ),
-        )
-}
-
-fn kind_nav(s: &AppState, k: &Kit, label: &'static str, kind: &'static str) -> El {
-    let count = s
-        .items
-        .iter()
-        .filter(|it| crate::labels::kind_matches(&it.kind, kind))
-        .filter(|it| !s.hide_read || !s.read.get(&it.id).map(|r| r.read).unwrap_or(false))
-        .count();
-    let active = s.page == Page::Feed && s.kind == kind;
-    row()
-        .key(format!("nav-kind-{kind}"))
-        .w_full()
-        .gap(10.0)
-        .items_center()
-        .px(10.0)
-        .py(7.0)
-        .radius(10.0)
-        .fill(if active { k.alpha(k.c.text_accent, if s.dark { 0.18 } else { 0.12 }) } else { Color::TRANSPARENT })
-        .hover_fill(k.c.hover)
-        .on_press(move |s: &mut AppState| {
-            s.page = Page::Feed;
-            s.kind = kind.into();
-        })
-        .child(text(label).font(meta_style()).color(if active { k.c.text_strong } else { k.c.text_weak }).grow(1.0))
-        .child(text(count.to_string()).font(meta_style()).color(k.c.text_muted))
-}
-
-fn done_view(s: &AppState, k: &Kit) -> El {
-    let mut list = col().w_full().gap(8.0).padding(24.0);
-    let mut any = false;
-    for item in &s.items {
-        if s.read.get(&item.id).map(|r| r.read).unwrap_or(false) {
-            any = true;
-            let id = item.id.clone();
-            list = list.child(
-                col()
-                    .w_full()
-                    .gap(4.0)
-                    .padding(12.0)
-                    .radius(12.0)
-                    .fill(card_fill(s, k))
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| open_article(s, &id, tx))
-                    .child(text(item.title.clone()).font(title_style()).color(k.c.text_strong).wrap())
-                    .child(text(format!("{} · {}", crate::labels::source_label(&item.source), item.date)).font(meta_style()).color(k.c.text_muted)),
-            );
-        }
-    }
-    if !any {
-        list = list.child(text("还没有已读文章。").font(body_style()).color(k.c.text_weak));
-    }
-    col().w_full().grow(1.0).min_h(0.0).child(col().key("done-scroll").grow(1.0).scroll(ScrollSpec::default()).child(list))
-}
-
-fn opinions_view(s: &AppState, k: &Kit) -> El {
-    if s.people.people.is_empty() && s.people.items.is_empty() {
-        return col()
-            .w_full()
-            .grow(1.0)
-            .padding(24.0)
-            .child(text("观点").font(reader_title_style()).color(k.c.text_strong))
-            .child(text("还没有缓存观点数据。同步后会拉取 /people.json，离线也能查看作者与观点。").font(body_style()).color(k.c.text_weak).wrap());
-    }
-    let mut chips = row().gap(6.0).items_center().flex_wrap();
-    let all_active = s.people_topic.is_empty();
-    chips = chips.child(
-        Button::new("全部话题")
-            .variant(if all_active { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut AppState| {
-                s.people_topic.clear();
-            })
-            .build(k),
-    );
-    for topic in &s.people.topics {
-        let key = topic.key.clone();
-        let active = s.people_topic == topic.key;
-        let label = if topic.emoji.is_empty() {
-            topic.label.clone()
-        } else {
-            format!("{} {}", topic.emoji, topic.label)
-        };
-        chips = chips.child(
-            Button::new(label)
-                .variant(if active { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut AppState| {
-                    s.people_topic = key.clone();
-                })
-                .build(k),
-        );
-    }
-    let mut author_chips = row().gap(6.0).items_center().flex_wrap();
-    for person in &s.people.people {
-        let pid = person.id.clone();
-        let active = s.people_person == person.id;
-        author_chips = author_chips.child(
-            Button::new(person.name.clone())
-                .variant(if active { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut AppState| {
-                    if s.people_person == pid {
-                        s.people_person.clear();
-                    } else {
-                        s.people_person = pid.clone();
-                    }
-                })
-                .build(k),
-        );
-    }
-    let mut authors = col().w_full().gap(8.0);
-    authors = authors.child(text("作者").font(title_style()).color(k.c.text_strong));
-    for person in &s.people.people {
-        if !s.people_topic.is_empty()
-            && !person.views.contains_key(&s.people_topic)
-            && !s.people.items.iter().any(|it| it.person == person.id && it.topics.iter().any(|t| t == &s.people_topic))
-        {
-            continue;
-        }
-        let pid = person.id.clone();
-        let selected = s.people_person == person.id;
-        let view_line = if s.people_topic.is_empty() {
-            person.summary.clone()
-        } else {
-            person
-                .views
-                .get(&s.people_topic)
-                .cloned()
-                .unwrap_or_else(|| person.summary.clone())
-        };
-        authors = authors.child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .padding(10.0)
-                .radius(12.0)
-                .fill(if selected { k.alpha(k.c.text_accent, 0.10) } else { card_fill(s, k) })
-                .border(1.0, hairline(s, k))
-                .on_press(move |s: &mut AppState| {
-                    if s.people_person == pid {
-                        s.people_person.clear();
-                    } else {
-                        s.people_person = pid.clone();
-                    }
-                })
-                .child(
-                    row()
-                        .gap(8.0)
-                        .items_center()
-                        .child(text(person.name.clone()).font(title_style()).color(k.c.text_strong))
-                        .child(text(person.zh.clone()).font(meta_style()).color(k.c.text_muted))
-                        .child(el().grow(1.0))
-                        .child(meta_pill(&format!("{} 条", person.n), k, s))
-                        .child(text(person.latest.clone()).font(meta_style()).color(k.c.text_muted)),
-                )
-                .child(text(person.bio.clone()).font(meta_style()).color(k.c.text_weak).wrap())
-                .child(text(view_line).font(body_style()).color(k.c.text_strong).wrap().max_lines(2)),
-        );
-    }
-    let mut views = col().w_full().gap(8.0);
-    if let Some(person) = s.people.person(&s.people_person) {
-        let mut summary = col()
-            .w_full()
-            .gap(6.0)
-            .padding(14.0)
-            .radius(12.0)
-            .fill(card_fill(s, k))
-            .border(1.0, hairline(s, k))
-            .child(
-                row()
-                    .gap(8.0)
-                    .items_center()
-                    .child(text(person.name.clone()).font(title_style()).color(k.c.text_strong))
-                    .child(text(person.zh.clone()).font(meta_style()).color(k.c.text_muted))
-                    .child(el().grow(1.0))
-                    .child(meta_pill(&format!("{} 条", person.n), k, s)),
-            )
-            .child(text(person.bio.clone()).font(meta_style()).color(k.c.text_weak).wrap())
-            .child(text(person.summary.clone()).font(body_style()).color(k.c.text_strong).wrap());
-        let view_text = if s.people_topic.is_empty() {
-            person.views.values().cloned().collect::<Vec<_>>().join(" ")
-        } else {
-            person.views.get(&s.people_topic).cloned().unwrap_or_default()
-        };
-        if !view_text.is_empty() {
-            summary = summary.child(text(view_text).font(body_style()).color(k.c.text_weak).wrap().max_lines(3));
-        }
-        views = views.child(summary);
-    }
-    views = views.child(text("观点列表").font(title_style()).color(k.c.text_strong));
-    for item in s.people.filtered_items(&s.people_topic, &s.people_person) {
-        let press_url = item.url.clone();
-        views = views.child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .padding(12.0)
-                .radius(12.0)
-                .fill(card_fill(s, k))
-                .border(1.0, hairline(s, k))
-                .on_press({
-                    let item_id = item.id.clone();
-                    let feed = crate::people::feed_id(item);
-                    move |s: &mut AppState, tx: &mut Tx| {
-                        open_people_item(s, &item_id, &feed, &press_url, tx);
-                    }
-                })
-                .child(
-                    text(item.title.clone())
-                    .font(title_style())
-                    .color(k.c.text_strong)
-                    .wrap(),
-                )
-                .child(
-                    text(format!(
-                        "{} · {} · {}",
-                        s.people.person(&item.person).map(|p| p.name.as_str()).unwrap_or(&item.person),
-                        item.kind,
-                        item.date
-                    ))
-                    .font(meta_style())
-                    .color(k.c.text_muted),
-                )
-                .child(text(item.gist.clone()).font(body_style()).color(k.c.text_weak).wrap().max_lines(2))
-                .child({
-                    let url = item.url.clone();
-                    if url.is_empty() {
-                        el().h(0.0)
-                    } else {
-                        Button::new("原文 ↗")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut AppState| request_open_external(s, &url, "观点原文"))
-                            .build(k)
-                    }
-                }),
-        );
-    }
-    col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(
-            col()
-                .key("people-scroll")
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(
-                    col()
-                        .w_full()
-                        .gap(14.0)
-                        .padding(24.0)
-                        .child(text("观点").font(reader_title_style()).color(k.c.text_strong))
-                        .child(chips)
-                        .child(author_chips)
-                        .child(views)
-                        .child(authors),
-                ),
-        )
-}
 
 fn toast_overlay(s: &AppState, k: &Kit) -> El {
     col()
@@ -1083,8 +757,11 @@ fn link_label(s: &AppState) -> String {
     match s.link {
         Link::Online if s.caching && s.status.starts_with("同步阅读版") => s.status.clone(),
         Link::Online if s.caching => format!("缓存正文 {}/{}", s.cache_done, s.cache_total),
+        Link::Online if s.jobs.uploading => "正在保存".into(),
+        Link::Online if s.jobs.upload_after.is_some() => "等待同步".into(),
         Link::Online => "已同步".into(),
         Link::Offline => "离线缓存".into(),
+        Link::Syncing if s.status.starts_with("推荐已更新") => "正在同步阅读记录".into(),
         Link::Syncing => "正在同步目录".into(),
     }
 }
@@ -1098,145 +775,11 @@ fn status_dot(s: &AppState, k: &Kit) -> El {
     el().size(7.0, 7.0).radius(4.0).fill(color)
 }
 
-fn nav_item(
-    s: &AppState,
-    k: &Kit,
-    label: &'static str,
-    glyph: &'static Icon,
-    page: Page,
-    current: Page,
-    count: Option<usize>,
-) -> El {
-    let active = page == current;
-    let ink = if active { k.c.text_strong } else { k.c.text_weak };
-    let mut item = row()
-        .key(format!("nav-{}", label))
-        .w_full()
-        .gap(10.0)
-        .items_center()
-        .px(10.0)
-        .py(8.0)
-        .radius(10.0)
-        .fill(if active { k.alpha(k.c.text_accent, if s.dark { 0.18 } else { 0.12 }) } else { Color::TRANSPARENT })
-        .hover_fill(k.c.hover)
-        .focusable(true)
-        .focus_ring(2.0, 1.0, k.c.border_focus)
-        .on_press(move |s: &mut AppState| {
-            if s.page == Page::Reader {
-                persist_progress(s);
-            }
-            s.page = page;
-            if page == Page::Feed {
-                s.kind.clear();
-            }
-            if page == Page::Creator {
-                refresh_creator(s);
-                cache_creator_images(s);
-            }
-            s.shortcuts_open = false;
-        })
-        .child(icon(glyph, 16.0).color(if active { k.c.text_accent } else { k.c.icon_muted }))
-        .child(text(label).font(TextStyle::new(13.0, if active { 620.0 } else { 500.0 }).lh(18.0)).color(ink).grow(1.0));
-    if let Some(n) = count.filter(|n| *n > 0) {
-        item = item.child(
-            el()
-                .px(6.0)
-                .py(1.0)
-                .radius(8.0)
-                .fill(if active { k.c.bg_accent } else { k.c.layer_02 })
-                .child(
-                    text(n.to_string())
-                        .font(TextStyle::new(11.0, 600.0).lh(14.0))
-                        .color(if active { k.c.submit_fg } else { k.c.text_muted }),
-                ),
-        );
-    }
-    item
-}
-
-fn header(s: &AppState, k: &Kit) -> El {
-    let (label, tone) = match s.link {
-        Link::Online => ("在线", k.c.success.fg),
-        Link::Offline => ("离线", k.c.warning.fg),
-        Link::Syncing => ("同步中", k.c.text_accent),
-    };
-    col()
-        .w_full()
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(12.0)
-                .px(24.0)
-                .py(14.0)
-                .child(text(page_title(s)).font(TextStyle::new(18.0, 650.0).lh(24.0)).color(k.c.text_strong))
-                .child(text(label).font(meta_style()).color(tone))
-                .child(
-                    text(s.status.clone())
-                        .font(meta_style())
-                        .color(k.c.text_muted)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    Button::new(if s.dark { "浅色" } else { "深色" })
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .shortcut("D")
-                        .on_press(|s: &mut AppState, tx: &mut Tx| toggle_theme(s, tx))
-                        .build(k),
-                )
-                .child(
-                    Button::new("同步")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .shortcut("R")
-                        .on_press(|s: &mut AppState| start_sync(s, true))
-                        .build(k),
-                )
-                .child(
-                    Button::new("同步阅读版")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| start_reader_sync(s))
-                        .build(k),
-                ),
-        )
-        .child(if s.link == Link::Offline {
-            row()
-                .w_full()
-                .px(24.0)
-                .py(8.0)
-                .fill(k.c.warning.bg)
-                .child(
-                    text("当前离线。正在显示本地缓存，恢复网络后会自动同步。")
-                        .font(meta_style())
-                        .color(k.c.warning.fg)
-                        .wrap(),
-                )
-        } else {
-            el().h(0.0)
-        })
-}
-
-fn page_title(s: &AppState) -> &'static str {
-    match s.page {
-        Page::Feed | Page::Login => "推荐",
-        Page::Reader => "阅读",
-        Page::Topics | Page::Topic => "专题",
-        Page::Todo => "待办",
-        Page::Done => "已读",
-        Page::Opinions => "观点",
-        Page::Creator => "创作",
-        Page::Settings => "设置",
-    }
-}
 
 fn page_body(s: &AppState, k: &Kit) -> El {
     match s.page {
         Page::Feed | Page::Login => feed_view(s, k),
-        Page::Reader => reader_view(s, k),
+        Page::Reader => reader_view(s),
         Page::Topics => topics_view(s, k),
         Page::Topic => topic_detail(s, k),
         Page::Todo => todo_view(s, k),
@@ -1248,244 +791,140 @@ fn page_body(s: &AppState, k: &Kit) -> El {
 }
 
 fn login_view(s: &AppState, k: &Kit) -> El {
-    col()
-        .w_full()
-        .h_full()
-        .center()
-        .fill(k.c.page)
-        .child(
-            col()
-                .w(420.0)
-                .gap(14.0)
-                .padding(28.0)
-                .radius(18.0)
-                .fill(card_fill(s, k))
-                .border(1.0, hairline(s, k))
-                .shadow(10.0, 28.0, k.alpha(k.c.black, if s.dark { 0.35 } else { 0.08 }))
-                .child(
-                    row()
-                        .gap(10.0)
-                        .items_center()
-                        .child(app_icon_el(s))
-                        .child(text("每日推荐").font(TextStyle::new(20.0, 650.0).lh(26.0)).color(k.c.text_strong)),
-                )
-                .child(
-                    text("登录后同步你的推荐。已缓存的文章可以离线阅读。")
-                        .font(body_style())
-                        .color(k.c.text_weak)
-                        .wrap(),
-                )
-                .child(text("用户名").font(meta_style()).color(k.c.text_strong))
-                .child(
-                    TextInput::new(&s.username)
-                        .label("用户名")
-                        .placeholder("用户名")
-                        .width(None)
-                        .on_edit(|s: &mut AppState| &mut s.username)
-                        .build(k),
-                )
-                .child(text("口令").font(meta_style()).color(k.c.text_strong))
-                .child(
-                    TextInput::new(&s.password)
-                        .label("口令")
-                        .placeholder("password")
-                        .secure()
-                        .width(None)
-                        .on_edit(|s: &mut AppState| &mut s.password)
-                        .on_submit(|s: &mut AppState, _| start_login(s))
-                        .build(k),
-                )
-                .child(
-                    text(if s.login_error.is_empty() {
-                        s.server.clone()
-                    } else {
-                        s.login_error.clone()
-                    })
-                    .font(meta_style())
-                    .color(if s.login_error.is_empty() {
-                        k.c.text_muted
-                    } else {
-                        k.c.danger.fg
-                    })
-                    .wrap(),
-                )
-                .child(
-                    Button::new("登录")
-                        .variant(ButtonVariant::Contrast)
-                        .on_press(|s: &mut AppState| start_login(s))
-                        .build(k),
-                ),
-        )
-}
-
-fn feed_view(s: &AppState, k: &Kit) -> El {
-    let ids = visible_ids(s);
-    let count = ids.len();
-    let filters = SegmentedControl::new(&["全部", "未读", "书签"], Some(match s.filter {
-        Filter::All => 0,
-        Filter::Unread => 1,
-        Filter::Bookmarked => 2,
-    }))
-    .key("feed-filter")
-    .on_pick(|s: &mut AppState, i, _| {
-        s.filter = match i {
-            1 => Filter::Unread,
-            2 => Filter::Bookmarked,
-            _ => Filter::All,
-        };
-        ensure_selection(s);
-    })
-    .build(k);
-
-    let sources = source_labels_for(s);
-    let mut source_labels = vec!["全部来源".to_string()];
-    source_labels.extend(sources.iter().map(|(_key, label, n)| format!("{label} {n}")));
-    let source_keys: Vec<String> = sources.iter().map(|(key, _, _)| key.clone()).collect();
-    let source_idx = if s.source.is_empty() {
-        0
-    } else {
-        source_keys.iter().position(|x| x == &s.source).map(|i| i + 1).unwrap_or(0)
+    let busy = s.link == Link::Syncing;
+    let serif = READER_SERIF;
+    let paper = if s.dark { k.c.page } else { rune::hex("#faf9f5").unwrap_or(k.c.page) };
+    let line = if s.dark { hairline(s, k) } else { rune::hex("#d8d5cb").unwrap_or(k.c.border_muted) };
+    let accent = if s.dark { k.c.text_accent } else { rune::hex("#a82b2b").unwrap_or(k.c.text_accent) };
+    let heading = TextStyle::new(25.0, 700.0).family(serif).lh(36.0);
+    let field = |label: &'static str, edit: &TextEdit, input: TextInput| {
+        col()
+            .w_full()
+            .child(text(label).font(TextStyle::new(11.0, 550.0).tracking(1.0).lh(16.0)).color(k.c.text_base))
+            .child(
+                input
+                    .label(label)
+                    .required(true)
+                    .plain()
+                    .text_style(TextStyle::new(16.0, 400.0))
+                    .width(None)
+                    .height(44.0)
+                    .disabled(busy)
+                    .build(k)
+                    .fill(if s.dark { k.c.layer_01 } else { Color::WHITE })
+                    .border(1.0, if edit.focused { k.c.text_strong } else { line }),
+            )
     };
-
-    col()
+    let username = TextInput::new(&s.username)
+        .on_edit(|s: &mut AppState| &mut s.username)
+        .on_submit(|_: &mut AppState, tx| tx.focus_in("login-password", "input", true));
+    let password = TextInput::new(&s.password)
+        .secure()
+        .on_edit(|s: &mut AppState| &mut s.password)
+        .on_submit(|s: &mut AppState, _| start_login(s));
+    let actions = row()
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
+        .center()
         .child(
-            col()
-                .w_full()
-                .gap(10.0)
-                .px(24.0)
-                .pt(4.0)
-                .pb(12.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(12.0)
-                        .items_center()
-                        .child(filters)
-                        .child(
-                            Button::new(if s.deep_only { "已深挖 · 开" } else { "已深挖" })
-                                .variant(if s.deep_only { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
-                                .control_size(ControlSize::Small)
-                                .on_press(|s: &mut AppState| s.deep_only = !s.deep_only)
-                                .build(k),
-                        )
-                        .child(
-                            Button::new(if s.hide_read { "显示已读" } else { "隐藏已读" })
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Small)
-                                .on_press(|s: &mut AppState| {
-                                    s.hide_read = !s.hide_read;
-                                    s.filter = if s.hide_read { Filter::Unread } else { Filter::All };
-                                    if !s.demo {
-                                        if let Ok(db) = Db::open(&s.home) {
-                                            let _ = db.set_meta("hide_read", if s.hide_read { "1" } else { "0" });
-                                        }
-                                    }
-                                    ensure_selection(s);
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            el().key("feed-search").grow(1.0).max_w(360.0).child(
-                                TextInput::new(&s.search)
-                                    .label("搜索")
-                                    .placeholder("搜索标题、摘要和正文")
-                                    .leading_icon(&glyphs::SEARCH)
-                                    .trailing(keycap("/", k))
-                                    .width(None)
-                                    .on_edit(|s: &mut AppState| &mut s.search)
-                                    .build(k),
-                            ),
-                        )
-                        .child(el().grow(1.0))
-                        .child(
-                            text(format!("{count} 篇"))
-                                .font(meta_style())
-                                .color(k.c.text_muted),
-                        ),
-                )
-                .child(filter_chips(s, k, &source_labels, &source_keys, source_idx)),
+            Button::new(if busy { "正在登录…" } else { "登录" })
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::ExtraLarge)
+                .disabled(busy)
+                .press_on_return(true)
+                .on_press(start_login)
+                .build(k)
+                .radius(0.0),
         )
         .child(
-            col()
-                .key("feed-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(
-                    col()
-                        .key("feed-rows")
-                        .w_full()
-                        .growth(GrowthSpec::default())
-                        .virtual_rows(
-                            feed_entries(s).len(),
-                            248.0,
-                            |s: &AppState, i| {
-                                feed_entries(s)
-                                    .get(i)
-                                    .map(|e| e.key())
-                                    .unwrap_or_else(|| format!("row-{i}"))
-                                    .into()
-                            },
-                            |s: &AppState, i| feed_entry_row(s, i),
-                        ),
-                ),
-        )
-}
-
-fn source_labels_for(s: &AppState) -> Vec<(String, String, usize)> {
-    let mut sources: Vec<(String, String, usize)> = Vec::new();
-    for it in &s.items {
-        if it.source.is_empty() {
-            continue;
-        }
-        if let Some(slot) = sources.iter_mut().find(|(k, _, _)| k == &it.source) {
-            slot.2 += 1;
-        } else {
-            sources.push((it.source.clone(), crate::labels::source_label(&it.source), 1));
-        }
-    }
-    sources.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)));
-    sources
-}
-
-fn filter_chips(
-    _s: &AppState,
-    k: &Kit,
-    sources: &[String],
-    source_keys: &[String],
-    source_idx: usize,
-) -> El {
-    let source_keys = source_keys.to_vec();
-    let mut row_el = row().gap(6.0).items_center().flex_wrap();
-    for (i, label) in sources.iter().enumerate() {
-        let active = i == source_idx;
-        let source_keys = source_keys.clone();
-        row_el = row_el.child(
-            Button::new(label.clone())
-                .variant(if active {
-                    ButtonVariant::Neutral
-                } else {
-                    ButtonVariant::Ghost
+            Button::new("申请账号")
+                .variant(ButtonVariant::Ghost)
+                .disabled(busy)
+                .press_on_return(true)
+                .label_with(move |_, _| {
+                    text("申请账号")
+                        .font(TextStyle::new(15.0, 400.0))
+                        .color(accent)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], accent)
                 })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut AppState| {
-                    s.source = if i == 0 {
-                        String::new()
-                    } else {
-                        source_keys.get(i - 1).cloned().unwrap_or_default()
-                    };
-                    s.category.clear();
-                    ensure_selection(s);
+                .on_press(|s: &mut AppState| {
+                    let url = absolute_url(&s.server, "/login#apply");
+                    request_open_external(s, &url, "申请账号");
                 })
                 .build(k),
         );
-    }
-    row_el
+    let form = col()
+        .key("login-form")
+        .role("form")
+        .label("登录")
+        .w(470.0)
+        .px(25.0)
+        .pt(21.0)
+        .pb(19.0)
+        .border(1.0, line)
+        .on_mount(|_: &mut AppState, tx| tx.focus_in("login-username", "input", true))
+        .child(text("登录").font(heading).color(k.c.text_strong))
+        .child(el().h(10.0))
+        .child(
+            text("每日推荐目前只对受邀和审批通过的账号开放。")
+                .font(TextStyle::new(15.0, 400.0).family(serif).italic().lh(24.0))
+                .color(k.c.text_weak)
+                .wrap(),
+        )
+        .child(el().h(14.0))
+        .child(field("用户名", &s.username, username).key("login-username"))
+        .child(el().h(14.0))
+        .child(field("口令", &s.password, password).key("login-password"))
+        .child(
+            col()
+                .w_full()
+                .min_h(40.0)
+                .center()
+                .child(text(&s.login_error).font(meta_style()).color(k.c.danger.fg).wrap().max_lines(4)),
+        )
+        .child(actions);
+
+    col()
+        .w_full()
+        .h_full()
+        .items_center()
+        .fill(paper)
+        .child(el().grow(1.0))
+        .child(text("私人读物").font(TextStyle::new(11.0, 650.0).tracking(2.0).lh(18.0)).color(accent))
+        .child(text("每日推荐").font(heading.tracking(3.0)).color(k.c.text_strong))
+        .child(el().h(13.0))
+        .child(el().w(460.0).h(1.0).fill(line))
+        .child(el().h(51.0))
+        .child(form)
+        .child(if s.server != DEFAULT_SERVER {
+            row()
+                .pt(12.0)
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(format!("服务器  {}", s.server))
+                        .font(meta_style())
+                        .color(k.c.text_weak)
+                        .max_w(340.0)
+                        .truncate(),
+                )
+                .child(
+                    Button::new("切回主站")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(busy)
+                        .on_press(|s: &mut AppState| {
+                            s.server_edit = TextEdit::new(DEFAULT_SERVER);
+                            s.password = TextEdit::default();
+                            s.login_error.clear();
+                            save_server(s);
+                        })
+                        .build(k),
+                )
+        } else {
+            el().h(0.0)
+        })
+        .child(el().grow(2.0))
 }
+
 
 #[derive(Clone)]
 enum FeedEntry {
@@ -1506,11 +945,10 @@ fn item_by_id<'a>(s: &'a AppState, id: &str) -> Option<&'a Item> {
     s.items.iter().find(|it| it.id == id)
 }
 
-fn feed_entries(s: &AppState) -> Vec<FeedEntry> {
-    let ids = visible_ids(s);
+fn feed_entries(s: &AppState, ids: &[String]) -> Vec<FeedEntry> {
     let by_id: HashMap<&str, &Item> = s.items.iter().map(|it| (it.id.as_str(), it)).collect();
     let mut topic_members: HashMap<String, Vec<String>> = HashMap::new();
-    for id in &ids {
+    for id in ids {
         if let Some(item) = by_id.get(id.as_str()) {
             if let Some(topic_id) = item.topic_ids.first() {
                 topic_members.entry(topic_id.clone()).or_default().push(id.clone());
@@ -1532,153 +970,11 @@ fn feed_entries(s: &AppState) -> Vec<FeedEntry> {
                 continue;
             }
         }
-        out.push(FeedEntry::Item(id));
+        out.push(FeedEntry::Item(id.clone()));
     }
     out
 }
 
-fn feed_entry_row(s: &AppState, index: usize) -> El {
-    match feed_entries(s).get(index) {
-        Some(FeedEntry::Item(id)) => feed_row_item(s, id),
-        Some(FeedEntry::Topic { id, items }) => topic_feed_card(s, id, items),
-        None => el().h(1.0),
-    }
-}
-
-fn topic_feed_card(s: &AppState, topic_id: &str, items: &[String]) -> El {
-    let k = kit_of(s);
-    let topic = s.topics.iter().find(|t| t.id == topic_id);
-    let title = topic.map(|t| t.title.clone()).unwrap_or_else(|| "专题".into());
-    let narrative = topic.map(|t| t.narrative.clone()).unwrap_or_default();
-    let open_id = topic_id.to_string();
-    let mut inner = col()
-        .w_full()
-        .gap(8.0)
-        .padding(14.0)
-        .radius(14.0)
-        .fill(card_fill(s, &k))
-        .border(1.0, hairline(s, &k))
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .on_press(move |s: &mut AppState| {
-                    s.open_topic = open_id.clone();
-                    s.page = Page::Topic;
-                })
-                .child(
-                    row()
-                        .gap(8.0)
-                        .items_center()
-                        .child(meta_pill("专题", &k, s))
-                        .child(text(title).font(title_style()).color(k.c.text_strong).wrap().grow(1.0))
-                        .child(meta_pill(&format!("{} 篇", items.len()), &k, s)),
-                )
-                .child(text(narrative).font(body_style()).color(k.c.text_weak).wrap().max_lines(3)),
-        )
-        .child(el().w_full().h(1.0).fill(hairline(s, &k)));
-    for id in items.iter().take(3) {
-        if let Some(item) = s.items.iter().find(|it| &it.id == id) {
-            let open_id = item.id.clone();
-            inner = inner.child(
-                text(item.title.clone())
-                    .font(meta_style())
-                    .color(k.c.text_accent)
-                    .wrap()
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| open_article(s, &open_id, tx)),
-            );
-        }
-    }
-    col()
-        .key(format!("feed-topic-{topic_id}"))
-        .w_full()
-        .px(24.0)
-        .py(6.0)
-        .child(inner)
-}
-
-fn item_dd(it: &Item) -> i64 {
-    serde_json::from_str::<serde_json::Value>(&it.raw)
-        .ok()
-        .and_then(|v| v.get("dd").and_then(|x| x.as_i64().or_else(|| x.as_u64().map(|n| n as i64))))
-        .unwrap_or(0)
-}
-
-fn visible_ids(s: &AppState) -> Vec<String> {
-    let q = s.search.text.trim().to_lowercase();
-    let bookmarked: HashSet<String> = s
-        .todos
-        .iter()
-        .filter(|t| !t.deleted)
-        .map(|t| {
-            if t.feed_id.is_empty() {
-                t.id.clone()
-            } else {
-                t.feed_id.clone()
-            }
-        })
-        .collect();
-    let search_hits: Option<HashSet<String>> = if q.is_empty() {
-        None
-    } else if s.demo {
-        None
-    } else {
-        Db::open(&s.home)
-            .ok()
-            .and_then(|db| db.search_ids(&q).ok())
-            .map(|ids| ids.into_iter().collect())
-    };
-    s.items
-        .iter()
-        .filter(|it| {
-            if !s.source.is_empty() && it.source != s.source {
-                return false;
-            }
-            if !s.category.is_empty() && it.category != s.category {
-                return false;
-            }
-            if !crate::labels::kind_matches(&it.kind, &s.kind) {
-                return false;
-            }
-            let read = s.read.get(&it.id).map(|r| r.read).unwrap_or(false);
-            if q.is_empty() {
-                match s.filter {
-                    Filter::Unread if read => return false,
-                    Filter::Bookmarked if !bookmarked.contains(&it.id) => return false,
-                    _ => {}
-                }
-                if s.hide_read && read && s.filter != Filter::Bookmarked {
-                    return false;
-                }
-                if s.deep_only && item_dd(it) <= 0 {
-                    return false;
-                }
-                return true;
-            }
-            match s.filter {
-                Filter::Bookmarked if !bookmarked.contains(&it.id) => return false,
-                _ => {}
-            }
-            if s.deep_only && item_dd(it) <= 0 {
-                return false;
-            }
-            if let Some(hits) = &search_hits {
-                return hits.contains(&it.id);
-            }
-            let mut blob = it.search_blob_with_label(&crate::labels::source_label(&it.source));
-            blob.push(' ');
-            blob.push_str(&it.source.to_lowercase());
-            for ((id, _), body) in &s.docs {
-                if id == &it.id {
-                    blob.push(' ');
-                    blob.push_str(&body.to_lowercase());
-                }
-            }
-            q.split_whitespace().all(|term| blob.contains(term))
-        })
-        .map(|it| it.id.clone())
-        .collect()
-}
 
 fn ensure_selection(s: &mut AppState) {
     let ids = visible_ids(s);
@@ -1688,178 +984,6 @@ fn ensure_selection(s: &mut AppState) {
     s.selected_id = ids.first().cloned().unwrap_or_default();
 }
 
-fn feed_row_item(s: &AppState, id: &str) -> El {
-    let k = kit_of(s);
-    let Some(item) = item_by_id(s, id) else {
-        return el().h(1.0);
-    };
-    let read = s.read.get(&item.id).map(|r| r.read).unwrap_or(false);
-    let bookmarked = s.todos.iter().any(|t| !t.deleted && (t.id == item.id || t.feed_id == item.id));
-    let selected = s.selected_id == item.id;
-    let open_id = item.id.clone();
-    let select_id = item.id.clone();
-    let poster = poster_el(s, item, &k, 132.0, 88.0);
-    row()
-        .key(format!("feed-{}", item.id))
-        .w_full()
-        .px(24.0)
-        .py(6.0)
-        .child(
-            row()
-                .w_full()
-                .gap(16.0)
-                .padding(12.0)
-                .radius(14.0)
-                .fill(if selected {
-                    k.alpha(k.c.text_accent, if s.dark { 0.14 } else { 0.08 })
-                } else {
-                    card_fill(s, &k)
-                })
-                .border(1.0, if selected { k.c.border_focus } else { hairline(s, &k) })
-                .shadow(1.0, 8.0, k.alpha(k.c.black, if s.dark { 0.28 } else { 0.05 }))
-                .hover_fill(k.c.hover)
-                .hover_border(if selected { k.c.border_focus } else { k.c.border_strong })
-                .focusable(true)
-                .focus_ring(2.0, 2.0, k.c.border_focus)
-                .focus_ring_radius(14.0)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.selected_id = select_id.clone();
-                    open_article(s, &open_id, tx);
-                })
-                .child(poster)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .gap(6.0)
-                        .child(
-                            row()
-                                .gap(8.0)
-                                .items_center()
-                                .child(if read {
-                                    el().w(0.0)
-                                } else {
-                                    el().size(7.0, 7.0).radius(4.0).fill(k.c.text_accent)
-                                })
-                                .child(
-                                    text(item.title.clone())
-                                        .font(title_style())
-                                        .color(if read { k.c.text_weak } else { k.c.text_strong })
-                                        .wrap()
-                                        .max_lines(3),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .items_center()
-                                .child(meta_pill(&crate::labels::source_label(&item.source), &k, s))
-                                .child(if crate::labels::source_label(&item.source) == crate::labels::kind_label(&item.kind)
-                                    || crate::labels::source_label(&item.source) == item.category
-                                {
-                                    el().w(0.0)
-                                } else {
-                                    meta_pill(crate::labels::kind_label(&item.kind), &k, s)
-                                })
-                                .child(if item.rt > 0 {
-                                    meta_pill(&format!("约 {} 分钟", item.rt), &k, s)
-                                } else {
-                                    el().w(0.0)
-                                })
-                                .child(if item.hn_points > 0 || item.hn_comments > 0 {
-                                    meta_pill(&format!("▲ {} · 💬 {}", item.hn_points, item.hn_comments), &k, s)
-                                } else {
-                                    el().w(0.0)
-                                })
-                                .child(if let Some(topic) = item.topic_ids.first() {
-                                    meta_pill(topic, &k, s)
-                                } else {
-                                    el().w(0.0)
-                                })
-                                .child(text(item.date.clone()).font(meta_style()).color(k.c.text_muted))
-                                .child(if bookmarked {
-                                    meta_pill("书签", &k, s)
-                                } else {
-                                    el().w(0.0)
-                                })
-                                .child(if item.comment_count() > 0 {
-                                    meta_pill(&format!("评论精选 {}", item.comment_count()), &k, s)
-                                } else {
-                                    el().w(0.0)
-                                })
-                                .child(if read {
-                                    text("已读").font(meta_style()).color(k.c.text_muted)
-                                } else {
-                                    text("未读").font(meta_style()).color(k.c.text_accent)
-                                }),
-                        )
-                        .child(media_card_line(item, s, &k))
-                        .child(
-                            text(item.takeaway.clone())
-                                .font(body_style())
-                                .color(if read { k.c.text_muted } else { k.c.text_weak })
-                                .wrap()
-                                .max_lines(2),
-                        )
-                        .child(if let Some(gist) = item.comments.as_ref().map(|c| c.gist.clone()).filter(|g| !g.is_empty()) {
-                            text(format!("精选评论 · {}  {}", item.comment_count(), gist))
-                                .font(meta_style())
-                                .color(k.c.text_muted)
-                                .wrap()
-                                .max_lines(2)
-                        } else {
-                            el().h(0.0)
-                        })
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .child(
-                                    Button::new(if read { "标为未读" } else { "标为已读" })
-                                        .variant(ButtonVariant::Ghost)
-                                        .control_size(ControlSize::Small)
-                                        .on_press({
-                                            let id = item.id.clone();
-                                            move |s: &mut AppState| {
-                                                let read = s.read.get(&id).map(|r| r.read).unwrap_or(false);
-                                                set_read_local(s, &id, !read, "manual");
-                                            }
-                                        })
-                                        .build(&k),
-                                )
-                                .child(
-                                    Button::new(if bookmarked { "取消收藏" } else { "收藏" })
-                                        .variant(ButtonVariant::Ghost)
-                                        .control_size(ControlSize::Small)
-                                        .on_press({
-                                            let id = item.id.clone();
-                                            move |s: &mut AppState| toggle_bookmark_id(s, &id)
-                                        })
-                                        .build(&k),
-                                )
-                                .child(
-                                    Button::new("原文 ↗")
-                                        .variant(ButtonVariant::Ghost)
-                                        .control_size(ControlSize::Small)
-                                        .on_press({
-                                            let url = item.url.clone();
-                                            move |s: &mut AppState| request_open_external(s, &url, "原文")
-                                        })
-                                        .build(&k),
-                                )
-                                .child(
-                                    Button::new("复制链接")
-                                        .variant(ButtonVariant::Ghost)
-                                        .control_size(ControlSize::Small)
-                                        .on_press({
-                                            let url = item.url.clone();
-                                            move |s: &mut AppState| copy_article_url(s, &url)
-                                        })
-                                        .build(&k),
-                                ),
-                        ),
-                ),
-        )
-}
 
 fn media_card_line(item: &Item, s: &AppState, k: &Kit) -> El {
     let mut bits = Vec::new();
@@ -1921,16 +1045,10 @@ fn poster_el(s: &AppState, item: &Item, k: &Kit, w: f32, h: f32) -> El {
     let key = if s.demo {
         format!("demo://poster/{}", item.id)
     } else {
-        item.media_path()
-            .map(|p| absolute_url(&s.server, p))
-            .unwrap_or_default()
+        item.media_path().map(|p| absolute_url(&s.server, p)).unwrap_or_default()
     };
     if let Some(img) = s.images.get(&key) {
-        el()
-            .size(w, h)
-            .radius(10.0)
-            .clip_rounded(10.0)
-            .pixels_fit(img.pixels(), SurfaceFit::Fill)
+        el().size(w, h).radius(2.0).clip_rounded(2.0).pixels_fit(img.pixels(), SurfaceFit::Fill)
     } else {
         let ch = item.title.chars().next().unwrap_or('读');
         col()
@@ -1974,158 +1092,93 @@ fn reader_tab_labels(keys: &[String]) -> Vec<&'static str> {
         .collect()
 }
 
-fn reader_surface(s: &AppState, k: &Kit) -> Color {
-    match s.reader_theme.as_str() {
-        "sepia" => rune::hex("#f4ecd8").unwrap_or(k.c.page),
-        "dark" => rune::hex("#14161a").unwrap_or(k.c.page),
-        "light" => rune::hex("#ffffff").unwrap_or(k.c.page),
-        _ => rune::hex("#faf8f4").unwrap_or(k.c.page),
-    }
+fn reader_kit(theme: &str) -> Kit {
+    let (paper, ink, accent) = match theme {
+        "dark" => ("#191715", "#f6f2ea", "#fe9695"),
+        "sepia" => ("#f4ecd8", "#30271e", "#90242b"),
+        "light" => ("#ffffff", "#191715", "#aa2931"),
+        _ => ("#faf8f4", "#191715", "#aa2931"),
+    };
+    Kit::from_palette(PaletteSeed {
+        bg: rune::hex(paper).unwrap(),
+        fg: rune::hex(ink).unwrap(),
+        accent: rune::hex(accent).unwrap(),
+    })
 }
 
-fn reader_view(s: &AppState, k: &Kit) -> El {
-    let item = s.items.iter().find(|it| it.id == s.open_id);
+fn reader_view(s: &AppState) -> El {
+    // Theme all reader surfaces and ink together, independently of the app shell.
+    let k = &reader_kit(&s.reader_theme);
+    let item = item_by_id(s, &s.open_id);
     let people_item = s.people.items.iter().find(|it| it.id == s.open_id);
-    let title = item
-        .map(|it| it.title.clone())
-        .or_else(|| people_item.map(|it| it.title.clone()))
-        .unwrap_or_else(|| "文章".into());
+    let title = item.map(|it| it.title.as_str()).or_else(|| people_item.map(|it| it.title.as_str())).unwrap_or("文章");
     let tab_keys = reader_tab_keys(s);
-    let tab_key = tab_keys
-        .get(s.reader_tab)
-        .cloned()
-        .or_else(|| tab_keys.first().cloned())
-        .unwrap_or_else(|| "sum".into());
+    let tab_key = tab_keys.get(s.reader_tab).or_else(|| tab_keys.first()).map(String::as_str).unwrap_or("sum");
     let body = s
         .docs
-        .get(&(s.open_id.clone(), tab_key.clone()))
-        .cloned()
-        .or_else(|| {
-            let label = crate::model::tab_label(&tab_key);
-            s.docs.get(&(s.open_id.clone(), label.into())).cloned()
-        })
-        .unwrap_or_default();
-    let no_reader = item.map(|it| !it.has_reader() && tab_keys.is_empty()).unwrap_or(false);
-    let show_title = true;
-    let _ = body_starts_with_title;
-    let url = item
-        .map(|it| it.url.clone())
-        .or_else(|| people_item.map(|it| it.url.clone()))
-        .unwrap_or_default();
-    let source = item.map(|it| it.source.clone()).unwrap_or_default();
-    let date = item.map(|it| it.date.clone()).unwrap_or_default();
-    let category = item.map(|it| it.category.clone()).unwrap_or_default();
-    let read = s.read.get(&s.open_id).map(|r| r.read).unwrap_or(false);
-    let bookmarked = s
-        .todos
-        .iter()
-        .any(|t| !t.deleted && (t.id == s.open_id || t.feed_id == s.open_id));
-    let progress = if s.scroll_d > 1.0 {
-        (s.scroll_y / s.scroll_d).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+        .get(&(s.open_id.clone(), tab_key.into()))
+        .or_else(|| s.docs.get(&(s.open_id.clone(), crate::model::tab_label(tab_key).into())))
+        .map(String::as_str)
+        .unwrap_or("");
+    let url = item.map(|it| it.url.as_str()).or_else(|| people_item.map(|it| it.url.as_str())).unwrap_or("");
+    let progress = if s.scroll_d > 1.0 { (s.scroll_y / s.scroll_d).clamp(0.0, 1.0) } else { 0.0 };
+
+    let mut article = col().w_full().gap(14.0).pt(30.0);
+    if let Some(item) = item {
+        article = article.child(reader_header_pills(s, k, item));
+    } else if let Some(opinion) = people_item {
+        article = article.child(text(format!("观点  ·  {}", opinion.date)).font(meta_style()).color(k.c.text_accent));
+    }
+    article = article.child(text(title).font(reader_title_style().family(READER_SERIF)).color(k.c.text_strong).wrap());
+    if let Some(item) = item {
+        article = article.child(reader_meta_line(s, k, item));
+        if matches!(item.kind.as_str(), "video" | "podcast" | "book" | "series") {
+            article = article.child(media_reader_panel(s, k, Some(item)));
+        }
+        if item.comments.is_some() {
+            article = article.child(comments_block(s, k, Some(item)));
+        }
+    }
+    if s.toc_open {
+        // Measure the title, media and expanded comments above the body.
+        article = article.on_layout_tx(|s: &mut AppState, rect, tx| {
+            if s.reader_header_height == rect[3] + 14.0 {
+                tx.live_only();
+            } else {
+                s.reader_header_height = rect[3] + 14.0;
+            }
+        });
+    }
+    let waiting = (s.reader_loading || s.reading.refreshing) && body.trim().is_empty();
+    let article =
+        col().w_full().max_w(800.0).gap(14.0).px(30.0).pb(52.0).child(article).child(if !body.trim().is_empty() {
+            reader_body(s, k, body, title)
+        } else if waiting {
+            col()
+                .w_full()
+                .gap(14.0)
+                .py(16.0)
+                .child(text("正在加载正文…").font(body_style()).color(k.c.text_weak))
+                .child(el().w_full().h(10.0).fill(k.c.layer_01))
+                .child(el().w_full().h(10.0).fill(k.c.layer_01))
+                .child(el().w(245.0).h(10.0).fill(k.c.layer_01))
+        } else {
+            no_reader_card(k, item)
+        });
     col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .fill(reader_surface(s, k))
+        .fill(k.c.page)
+        .child(reader_toolbar(s, k, &tab_keys, url))
+        .child(toc_panel(s, k, body))
         .child(
             row()
                 .w_full()
                 .h(2.0)
                 .child(el().grow(progress.max(0.001)).h(2.0).fill(k.c.text_accent))
-                .child(el().grow((1.0 - progress).max(0.001)).h(2.0).fill(k.alpha(k.c.text_strong, 0.08))),
+                .child(el().grow((1.0 - progress).max(0.001)).h(2.0).fill(k.c.border_base)),
         )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .px(24.0)
-                .py(8.0)
-                .child(
-                    Button::new("返回")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .shortcut("Esc")
-                        .on_press(|s: &mut AppState| {
-                            persist_progress(s);
-                            s.page = if s.reader_from_people { Page::Opinions } else { Page::Feed };
-                            s.reader_from_people = false;
-                        })
-                        .build(k),
-                )
-                .child(
-                    {
-                        let labels = reader_tab_labels(&tab_keys);
-                        if labels.is_empty() {
-                            el().w(0.0)
-                        } else {
-                            SegmentedControl::new(&labels, Some(s.reader_tab.min(labels.len().saturating_sub(1))))
-                                .key("reader-tabs")
-                                .width(Some(280.0))
-                                .on_pick(|s: &mut AppState, i, _| s.reader_tab = i)
-                                .build(k)
-                        }
-                    },
-                )
-                .child(el().grow(1.0))
-                .child(
-                    Button::new(if read { "标为未读" } else { "标为已读" })
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .shortcut("M")
-                        .on_press(|s: &mut AppState| toggle_read(s))
-                        .build(k),
-                )
-                .child(
-                    Button::new(if bookmarked { "取消书签" } else { "加入书签" })
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .shortcut("B")
-                        .on_press(|s: &mut AppState| toggle_bookmark(s))
-                        .build(k),
-                )
-                .child(
-                    Button::new("✎ 创作")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| open_item_composer(s))
-                        .build(k),
-                )
-                .child(
-                    Button::new("译成中文")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| translate_open_article(s))
-                        .build(k),
-                )
-                .child(
-                    Button::new("原网页 ↗")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .shortcut("V")
-                        .on_press({
-                            let url = url.clone();
-                            move |s: &mut AppState| request_open_external(s, &url, "原网页")
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new("复制链接")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .shortcut("C")
-                        .on_press({
-                            let url = url.clone();
-                            move |s: &mut AppState| copy_article_url(s, &url)
-                        })
-                        .build(k),
-                ),
-        )
-        .child(reader_toolbar(s, k))
-        .child(toc_panel(s, k, &body))
         .child(
             col()
                 .key("reader-scroll")
@@ -2133,45 +1186,21 @@ fn reader_view(s: &AppState, k: &Kit) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .on_scroll_offset_state(|s: &mut AppState, pos: ScrollPos, tx: &mut Tx| {
+                .on_scroll_offset_state(move |s: &mut AppState, pos: ScrollPos, tx: &mut Tx| {
+                    if waiting {
+                        return;
+                    }
                     if let Some(y) = s.restore_y.take() {
                         tx.scroll_to_y("reader-scroll", y);
                     }
                     s.scroll_y = pos.offset[1];
-                    s.scroll_d = pos.max[1].max(pos.drawn[1]);
+                    s.scroll_d = pos.max[1];
                 })
-                .child(
-                    col()
-                        .w_full()
-                        .items_center()
-                        .child(
-                            col()
-                                .w_full()
-                                .max_w(760.0)
-                                .gap(14.0)
-                                .px(28.0)
-                                .py(12.0)
-                                .child(reader_header_pills(s, k, item, &source, &category, &date))
-                                .child(if show_title {
-                                    text(title)
-                                        .font(reader_title_style())
-                                        .color(k.c.text_strong)
-                                        .wrap()
-                                } else {
-                                    el().h(0.0)
-                                })
-                                .child(reader_meta_line(s, k, item))
-                                .child(media_reader_panel(s, k, item))
-                                .child(comments_block(s, k, item))
-                                .child(if no_reader || body.trim().is_empty() {
-                                    no_reader_card(s, k, item)
-                                } else {
-                                    reader_body(s, k, &body, &tab_key)
-                                })
-                                .child(reader_footer(s, k, item))
-                                .child(el().h(32.0)),
-                        ),
-                ),
+                .child(col().w_full().items_center().child(if waiting {
+                    article
+                } else {
+                    article.child(reader_footer(s, k, item))
+                })),
         )
 }
 
@@ -2189,10 +1218,14 @@ fn reader_footer(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
                     .radius(12.0)
                     .fill(card_fill(s, k))
                     .on_press(move |s: &mut AppState| {
+                        persist_progress(s);
+                        s.reading.cancel();
                         s.open_topic = open.clone();
                         s.page = Page::Topic;
                     })
-                    .child(text(format!("同一专题 · {}", topic.title)).font(title_style()).color(k.c.text_strong).wrap())
+                    .child(
+                        text(format!("同一专题 · {}", topic.title)).font(title_style()).color(k.c.text_strong).wrap(),
+                    )
                     .child(text(topic.narrative.clone()).font(meta_style()).color(k.c.text_muted).wrap().max_lines(3)),
             );
         }
@@ -2216,26 +1249,16 @@ fn reader_footer(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
             );
         }
     }
-    let ids = visible_ids(s);
+    let ids = &s.reading.order;
     if let Some(pos) = ids.iter().position(|id| id == &item.id) {
-        let prev_ids = ids.clone();
-        let next_ids = ids.clone();
         let total = ids.len();
         let prev_title = if pos > 0 {
-            s.items
-                .iter()
-                .find(|it| it.id == ids[pos - 1])
-                .map(|it| it.title.clone())
-                .unwrap_or_default()
+            s.items.iter().find(|it| it.id == ids[pos - 1]).map(|it| it.title.clone()).unwrap_or_default()
         } else {
             String::new()
         };
         let next_title = if pos + 1 < ids.len() {
-            s.items
-                .iter()
-                .find(|it| it.id == ids[pos + 1])
-                .map(|it| it.title.clone())
-                .unwrap_or_default()
+            s.items.iter().find(|it| it.id == ids[pos + 1]).map(|it| it.title.clone()).unwrap_or_default()
         } else {
             String::new()
         };
@@ -2251,10 +1274,11 @@ fn reader_footer(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
                             Button::new("上一篇")
                                 .variant(ButtonVariant::Neutral)
                                 .control_size(ControlSize::Small)
+                                .disabled(pos == 0)
                                 .shortcut("[")
                                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                                     if pos > 0 {
-                                        open_article(s, &prev_ids[pos - 1], tx);
+                                        reader_step(s, -1, tx);
                                     }
                                 })
                                 .build(k),
@@ -2264,10 +1288,11 @@ fn reader_footer(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
                             Button::new("下一篇")
                                 .variant(ButtonVariant::Neutral)
                                 .control_size(ControlSize::Small)
+                                .disabled(pos + 1 >= total)
                                 .shortcut("]")
                                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                    if pos + 1 < next_ids.len() {
-                                        open_article(s, &next_ids[pos + 1], tx);
+                                    if pos + 1 < total {
+                                        reader_step(s, 1, tx);
                                     }
                                 })
                                 .build(k),
@@ -2289,7 +1314,7 @@ fn reader_footer(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
 }
 
 fn maybe_auto_read(s: &mut AppState, now: i64) {
-    if s.read.get(&s.open_id).map(|r| r.read).unwrap_or(false) {
+    if s.reader_loading || s.read.get(&s.open_id).map(|r| r.read).unwrap_or(false) {
         return;
     }
     let Some(item) = s.items.iter().find(|it| it.id == s.open_id) else { return };
@@ -2298,70 +1323,159 @@ fn maybe_auto_read(s: &mut AppState, now: i64) {
     }
     let dwell = now - s.reader_opened_at;
     let at_bottom = s.scroll_d > 0.0 && s.scroll_y + 24.0 >= s.scroll_d;
-    if (at_bottom && dwell >= 15_000) || dwell >= 180_000 {
+    if ((at_bottom && dwell >= 15_000) || dwell >= 180_000) && reading::has_active_body(s) {
         set_read_local(s, &s.open_id.clone(), true, "auto");
     }
 }
 
-fn reader_toolbar(s: &AppState, k: &Kit) -> El {
-    row()
-        .gap(6.0)
+fn reader_button(label: &str) -> Button {
+    Button::new(label).variant(ButtonVariant::Ghost).press_on_return(true)
+}
+
+fn reader_toolbar(s: &AppState, k: &Kit, tab_keys: &[String], url: &str) -> El {
+    let read = s.read.get(&s.open_id).is_some_and(|r| r.read);
+    let bookmarked = s.todos.iter().any(|t| !t.deleted && (t.id == s.open_id || t.feed_id == s.open_id));
+    let bookmark_label = if bookmarked { "取消书签" } else { "加入书签" };
+    let mut tools = row()
+        .w_full()
         .items_center()
+        .px(14.0)
+        .py(9.0)
+        .gap(2.0)
+        .child(reader_button("← 返回").shortcut("Esc").on_press(back_from_reader).build(k))
         .child(
-            Button::new("目录")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| s.toc_open = !s.toc_open)
+            reader_button("目录")
+                .expanded(s.toc_open)
+                .on_press(|s: &mut AppState| {
+                    s.toc_open = !s.toc_open;
+                    s.reader_options_open = false;
+                })
+                .build(k),
+        );
+    let labels = reader_tab_labels(tab_keys);
+    if !labels.is_empty() {
+        let active = s.reader_tab.min(labels.len() - 1);
+        tools = tools.child(
+            SegmentedControl::new(&labels, Some(active))
+                .key("reader-tabs")
+                .label("阅读版本")
+                .as_tabs()
+                .flat()
+                .width(Some((labels.len() as f32 * 94.0).min(376.0)))
+                .segment_active_tint(active, k.c.text_strong, k.c.page)
+                .on_pick(|s: &mut AppState, i, tx| {
+                    switch_reader_tab(s, i, tx);
+                })
+                .build(k),
+        );
+    }
+    tools = tools
+        .child(el().grow(1.0))
+        .child(
+            reader_button(if read { "标为未读" } else { "标为已读" })
+                .disabled(item_by_id(s, &s.open_id).is_none())
+                .shortcut("M")
+                .on_press(toggle_read)
                 .build(k),
         )
         .child(
-            Button::new("A-")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+            rune_kit::IconButton::new(if bookmarked { &glyphs::STAR_FILLED } else { &glyphs::STAR })
+                .variant(rune_kit::IconButtonVariant::Ghost)
+                .disabled(item_by_id(s, &s.open_id).is_none() && !bookmarked)
+                .label(bookmark_label)
+                .help(bookmark_label)
+                .press_on_return(true)
+                .shortcut("B")
+                .on_press(toggle_bookmark)
+                .build(k),
+        );
+    if !s.creator_forbidden && s.role.eq_ignore_ascii_case("admin") && item_by_id(s, &s.open_id).is_some() {
+        tools = tools.child(reader_button("创作").on_press(open_item_composer).build(k));
+    }
+    if !url.is_empty() {
+        let target = url.to_string();
+        let copy = target.clone();
+        tools = tools
+            .child(
+                reader_button("打开原文 ↗")
+                    .shortcut("V")
+                    .on_press(move |s: &mut AppState| request_open_external(s, &target, "原网页"))
+                    .build(k),
+            )
+            .child(
+                rune_kit::IconButton::new(&glyphs::COPY)
+                    .variant(rune_kit::IconButtonVariant::Ghost)
+                    .label("复制链接")
+                    .help("复制链接")
+                    .press_on_return(true)
+                    .shortcut("C")
+                    .on_press(move |s: &mut AppState| copy_article_url(s, &copy))
+                    .build(k),
+            );
+    }
+    tools = tools.child(
+        reader_button("阅读设置")
+            .expanded(s.reader_options_open)
+            .on_press(|s: &mut AppState| {
+                s.reader_options_open = !s.reader_options_open;
+                s.toc_open = false;
+            })
+            .build(k),
+    );
+    if !s.reader_options_open {
+        return tools;
+    }
+    let options = row()
+        .w_full()
+        .px(16.0)
+        .py(9.0)
+        .gap(4.0)
+        .items_center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+        .child(
+            reader_button("A−")
+                .disabled(s.reader_font == 0)
                 .on_press(|s: &mut AppState| {
                     s.reader_font = s.reader_font.saturating_sub(1);
                     persist_reader_prefs(s);
                 })
                 .build(k),
         )
+        .child(text(format!("{:.0}", reader_px(s))).font(meta_style()).color(k.c.text_weak))
         .child(
-            Button::new("A+")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+            reader_button("A+")
+                .disabled(s.reader_font >= 3)
                 .on_press(|s: &mut AppState| {
                     s.reader_font = (s.reader_font + 1).min(3);
                     persist_reader_prefs(s);
                 })
                 .build(k),
         )
+        .child(el().w(1.0).h(16.0).fill(k.c.border_base))
         .child(theme_btn(s, k, "纸张", "paper"))
         .child(theme_btn(s, k, "亮色", "light"))
         .child(theme_btn(s, k, "护眼", "sepia"))
         .child(theme_btn(s, k, "深色", "dark"))
+        .child(el().grow(1.0))
+        .child(reader_button("译成中文").on_press(translate_open_article).build(k))
         .child(
-            Button::new("同步阅读版")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+            reader_button("同步阅读版")
+                .disabled(s.reader_loading)
                 .on_press(|s: &mut AppState| sync_open_reader(s, false))
                 .build(k),
         )
         .child(
-            Button::new("抓取原网页正文")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+            reader_button("抓取原网页正文")
+                .disabled(s.reader_loading || url.is_empty())
                 .on_press(|s: &mut AppState| sync_open_reader(s, true))
                 .build(k),
-        )
+        );
+    col().w_full().child(tools).child(options)
 }
 
 fn theme_btn(s: &AppState, k: &Kit, label: &'static str, theme: &'static str) -> El {
-    Button::new(label)
-        .variant(if s.reader_theme == theme {
-            ButtonVariant::Neutral
-        } else {
-            ButtonVariant::Ghost
-        })
-        .control_size(ControlSize::Small)
+    reader_button(label)
+        .pressed(s.reader_theme == theme)
         .on_press(move |s: &mut AppState| {
             s.reader_theme = theme.into();
             persist_reader_prefs(s);
@@ -2379,115 +1493,109 @@ fn persist_reader_prefs(s: &AppState) {
     }
 }
 
-fn reader_header_pills(s: &AppState, k: &Kit, item: Option<&Item>, source: &str, category: &str, date: &str) -> El {
-    let kind = item.map(|it| it.kind.as_str()).unwrap_or("");
-    let mut row_el = row().gap(8.0).items_center();
-    for pill in crate::labels::header_pills(source, category, kind) {
-        row_el = row_el.child(meta_pill(&pill, k, s));
+fn reader_header_pills(s: &AppState, k: &Kit, item: &Item) -> El {
+    let labels = crate::labels::header_pills(&item.source, &item.category, &item.kind);
+    let mut line = row().w_full().items_center().gap(14.0).child(
+        text(labels.join("  ·  "))
+            .font(TextStyle::new(12.0, 600.0).tracking(0.6).lh(18.0))
+            .color(k.c.text_accent)
+            .shrink()
+            .truncate(),
+    );
+    if let Some(topic) = item.topic_ids.first().and_then(|id| s.topics.iter().find(|t| &t.id == id)) {
+        let open = topic.id.clone();
+        line = line.child(el().w(1.0).h(13.0).fill(k.c.border_base)).child(
+            text(format!("专题 · {}", topic.title))
+                .font(meta_style())
+                .color(k.c.text_weak)
+                .shrink()
+                .truncate()
+                .on_press(move |s: &mut AppState| {
+                    persist_progress(s);
+                    s.open_topic = open.clone();
+                    s.page = Page::Topic;
+                }),
+        );
     }
-    if let Some(item) = item {
-        if let Some(topic_id) = item.topic_ids.first() {
-            if let Some(topic) = s.topics.iter().find(|t| &t.id == topic_id) {
-                let open = topic.id.clone();
-                let title = topic.title.clone();
-                row_el = row_el.child(
-                    el()
-                        .px(7.0)
-                        .py(2.0)
-                        .radius(7.0)
-                        .fill(k.alpha(k.c.text_accent, 0.10))
-                        .on_press(move |s: &mut AppState| {
-                            s.open_topic = open.clone();
-                            s.page = Page::Topic;
-                        })
-                        .child(text(title).font(meta_style()).color(k.c.text_accent)),
-                );
-            }
-        }
-    }
-    row_el.child(text(date.to_string()).font(meta_style()).color(k.c.text_muted))
+    line
 }
 
 fn toc_panel(s: &AppState, k: &Kit, body: &str) -> El {
     if !s.toc_open {
         return el().h(0.0);
     }
-    let doc = crate::html::parse_html_cached(&format!("{}:toc", s.open_id), body);
-    let jumps = crate::html::heading_offsets_with_images(&doc, reader_px(s), reader_chrome_h(s), |key| {
+    // Multiple tabs and refreshed versions can share an article id.
+    let mut doc = crate::html::parse_html_cached(&format!("{}:toc:{}", s.open_id, fnv_key(body)), body);
+    if let Some(item) = item_by_id(s, &s.open_id) {
+        crate::html::strip_duplicate_title(&mut doc, &item.title);
+    }
+    let jumps = crate::html::heading_offsets_with_images(&doc, reader_px(s), s.reader_header_height, |key| {
         s.image_dims.get(key).copied()
     });
-    let active = crate::html::active_heading(&jumps, s.scroll_y)
-        .map(|j| j.id.clone())
-        .unwrap_or_else(|| s.toc_active.clone());
-    let mut panel = col().w_full().gap(4.0).padding(10.0).fill(card_fill(s, k));
-    panel = panel.child(text("目录").font(title_style()).color(k.c.text_strong));
+    let active =
+        crate::html::active_heading(&jumps, s.scroll_y).map(|j| j.id.clone()).unwrap_or_else(|| s.toc_active.clone());
+    let mut panel = col().w_full().py(8.0).px(24.0).gap(2.0);
+    if jumps.is_empty() {
+        panel = panel.child(text("本页暂无目录").font(meta_style()).color(k.c.text_weak));
+    }
     for jump in jumps {
-        let needle = jump.id.clone();
-        let y = jump.y;
-        let is_active = active == jump.id || s.toc_active == jump.id;
+        let is_active = active == jump.id;
         panel = panel.child(
-            text(format!("{}{}", "  ".repeat(jump.level.saturating_sub(1) as usize), jump.title))
-                .font(meta_style())
-                .color(if is_active { k.c.text_strong } else { k.c.text_accent })
-                .wrap()
+            row()
+                .w_full()
+                .pl(12.0 + 14.0 * jump.level.saturating_sub(1) as f32)
+                .py(5.0)
+                .hover_fill(k.c.hover)
+                .border_sides([0.0, 0.0, 0.0, 2.0], if is_active { k.c.text_accent } else { k.c.border_base })
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.toc_active = needle.clone();
-                    s.restore_y = Some(y);
-                    tx.scroll_to_y("reader-scroll", y);
-                }),
+                    s.toc_active = jump.id.clone();
+                    s.toc_open = false;
+                    s.restore_y = None;
+                    tx.scroll_to_y("reader-scroll", jump.y);
+                })
+                .child(
+                    text(jump.title)
+                        .font(TextStyle::new(13.0, 500.0).lh(18.0))
+                        .color(if is_active { k.c.text_accent } else { k.c.text_base })
+                        .shrink()
+                        .truncate(),
+                ),
         );
     }
-    panel
+    col()
+        .key(format!("reader-toc-{}-{}", s.open_id, s.reader_tab))
+        .w_full()
+        .max_h(162.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+        .scroll(ScrollSpec::default())
+        .child(panel)
 }
 
-fn reader_chrome_h(s: &AppState) -> f32 {
-    let mut h = 12.0 + 28.0 + 72.0 + 28.0;
-    if let Some(item) = s.items.iter().find(|it| it.id == s.open_id) {
-        if !item.takeaway.is_empty() {
-            h += 78.0;
-        }
-        if item.comment_count() > 0 {
-            h += if s.comments_open { 220.0 } else { 52.0 };
-        }
-        if item.kind == "video" || item.kind == "podcast" || item.kind == "book" || item.kind == "series" {
-            h += 88.0;
-        }
-    }
-    h
-}
-
-fn reader_meta_line(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
-    let Some(item) = item else { return el().h(0.0) };
+fn reader_meta_line(s: &AppState, k: &Kit, item: &Item) -> El {
     let mut bits = Vec::new();
-    if item.rt > 0 {
-        bits.push(format!("约 {} 分钟", item.rt));
-    }
     if !item.author.is_empty() {
         bits.push(item.author.clone());
     }
     if !item.date.is_empty() {
         bits.push(item.date.clone());
     }
-    let mut block = col().w_full().gap(8.0);
+    if item.rt > 0 {
+        bits.push(format!("约 {} 分钟", item.rt));
+    }
+    let mut block = col().w_full().gap(16.0);
     if !bits.is_empty() {
-        block = block.child(text(bits.join(" · ")).font(meta_style()).color(k.c.text_muted));
+        block = block.child(text(bits.join("  ·  ")).font(meta_style()).color(k.c.text_muted).wrap());
     }
     if !item.takeaway.is_empty() {
         block = block.child(
-            row()
+            col()
                 .w_full()
-                .gap(0.0)
-                .radius(10.0)
-                .child(el().w(3.0).fill(k.c.text_accent))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(6.0)
-                        .padding(12.0)
-                        .fill(card_fill(s, k))
-                        .child(text("核心要点 / Takeaway").font(meta_style()).color(k.c.text_accent))
-                        .child(text(item.takeaway.clone()).font(reader_body_style(s)).color(k.c.text_weak).wrap()),
-                ),
+                .gap(5.0)
+                .pl(14.0)
+                .py(3.0)
+                .border_sides([0.0, 0.0, 0.0, 2.0], k.c.text_accent)
+                .child(text("核心要点").font(meta_style()).color(k.c.text_accent))
+                .child(text(&item.takeaway).font(reader_body_style(s)).color(k.c.text_base).wrap()),
         );
     }
     if let Some(fail) = s.docs.get(&(item.id.clone(), "webFail".into())) {
@@ -2504,13 +1612,7 @@ fn media_reader_panel(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
     if !matches!(item.kind.as_str(), "video" | "podcast" | "book" | "series") {
         return el().h(0.0);
     }
-    let mut card = col()
-        .w_full()
-        .gap(8.0)
-        .padding(12.0)
-        .radius(12.0)
-        .fill(card_fill(s, k))
-        .border(1.0, hairline(s, k));
+    let mut card = col().w_full().gap(8.0).padding(12.0).fill(k.c.layer_01).border(1.0, hairline(s, k));
     card = card.child(media_card_line(item, s, k));
     if item.kind == "video" || item.kind == "podcast" {
         let play_id = item.play_id.clone();
@@ -2518,11 +1620,8 @@ fn media_reader_panel(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
         let url = item.url.clone();
         if !play_id.is_empty() {
             let seen = s.progress.get(&play_id).map(|r| r.t).unwrap_or(0);
-            card = card.child(
-                text(format!("播放进度 {seen} / {duration} 秒"))
-                    .font(meta_style())
-                    .color(k.c.text_muted),
-            );
+            card =
+                card.child(text(format!("播放进度 {seen} / {duration} 秒")).font(meta_style()).color(k.c.text_muted));
             let play_for_btn = play_id.clone();
             card = card.child(
                 Button::new("记下看到这里（+30 秒）")
@@ -2545,25 +1644,19 @@ fn media_reader_panel(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
             );
         }
     }
-    if item.kind == "book" {
-        if !item.weread.is_empty() {
-            let url = item.weread.clone();
-            card = card.child(
-                Button::new("前往微信读书 ↗")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut AppState| request_open_external(s, &url, "前往微信读书"))
-                    .build(k),
-            );
-        }
+    if item.kind == "book" && !item.weread.is_empty() {
+        let url = item.weread.clone();
+        card = card.child(
+            Button::new("前往微信读书 ↗")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| request_open_external(s, &url, "前往微信读书"))
+                .build(k),
+        );
     }
     if item.kind == "series" {
         for (n, url, part) in item.episodes().into_iter().take(8) {
-            let label = if part.is_empty() {
-                format!("第 {n} 集 ↗")
-            } else {
-                format!("第 {n} 集 · {part} ↗")
-            };
+            let label = if part.is_empty() { format!("第 {n} 集 ↗") } else { format!("第 {n} 集 · {part} ↗") };
             card = card.child(
                 text(label)
                     .font(meta_style())
@@ -2579,20 +1672,14 @@ fn save_play_progress(s: &mut AppState, play_id: &str, t: i64, d: i64) {
     if play_id.is_empty() {
         return;
     }
-    s.progress.insert(
-        play_id.to_string(),
-        ProgressRec {
-            t,
-            d,
-            updated_at: now_ms(),
-            dirty: true,
-        },
-    );
+    s.progress.insert(play_id.to_string(), ProgressRec { t, d, updated_at: now_ms(), dirty: true });
     if s.demo {
         return;
     }
     if let Ok(db) = Db::open(&s.home) {
-        let _ = db.set_video_progress(play_id, t, d);
+        if db.set_video_progress(play_id, t, d).is_ok() {
+            s.jobs.edited();
+        }
         s.progress = db.load_progress().unwrap_or_default();
     }
 }
@@ -2604,23 +1691,12 @@ fn comments_block(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
     if comments.picks.is_empty() && comments.gist.is_empty() {
         return el().h(0.0);
     }
-    let mut block = col()
-        .w_full()
-        .gap(8.0)
-        .padding(12.0)
-        .radius(12.0)
-        .fill(card_fill(s, k))
-        .border(1.0, hairline(s, k))
-        .child(
-            text(format!(
-                "{} 评论精选 · {}",
-                if s.comments_open { "▾" } else { "▸" },
-                comments.picks.len()
-            ))
+    let mut block = col().w_full().gap(8.0).padding(12.0).fill(k.c.layer_01).border(1.0, hairline(s, k)).child(
+        text(format!("{} 评论精选 · {}", if s.comments_open { "▾" } else { "▸" }, comments.picks.len()))
             .font(title_style())
             .color(k.c.text_strong)
             .on_press(|s: &mut AppState| s.comments_open = !s.comments_open),
-        );
+    );
     if !comments.gist.is_empty() {
         block = block.child(text(comments.gist.clone()).font(body_style()).color(k.c.text_weak).wrap());
     }
@@ -2658,15 +1734,13 @@ fn comments_block(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
     }
     if !comments.kind.is_empty() || !comments.fetched_at.is_empty() {
         block = block.child(
-            text(format!("{} · {}", comments.kind, comments.fetched_at))
-                .font(meta_style())
-                .color(k.c.text_muted),
+            text(format!("{} · {}", comments.kind, comments.fetched_at)).font(meta_style()).color(k.c.text_muted),
         );
     }
     block
 }
 
-fn no_reader_card(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
+fn no_reader_card(k: &Kit, item: Option<&Item>) -> El {
     let Some(item) = item else {
         return text("这篇还没有阅读版。").font(body_style()).color(k.c.text_weak);
     };
@@ -2674,10 +1748,12 @@ fn no_reader_card(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
         .w_full()
         .gap(10.0)
         .padding(14.0)
-        .radius(12.0)
-        .fill(card_fill(s, k))
-        .child(text(if item.has_reader() { "阅读版还没同步到本地" } else { "这篇还没有阅读版" }).font(title_style()).color(k.c.text_strong))
-        .child(text(item.takeaway.clone()).font(body_style()).color(k.c.text_weak).wrap())
+        .fill(k.c.layer_01)
+        .child(
+            text(if item.has_reader() { "阅读版还没同步到本地" } else { "这篇还没有阅读版" })
+                .font(title_style())
+                .color(k.c.text_strong),
+        )
         .child(
             row()
                 .gap(8.0)
@@ -2707,12 +1783,12 @@ fn no_reader_card(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
         actions.push(("打开备份页 ↗".into(), item.raw_url.clone()));
     }
     if !item.url.is_empty() {
-        actions.push(("打开原文 ↗".into(), item.url.clone()));
-    }
-    if !item.play_id.is_empty() || item.kind == "video" || item.kind == "podcast" {
-        if !item.url.is_empty() {
-            actions.push(("在原站播放 ↗".into(), item.url.clone()));
-        }
+        let label = if !item.play_id.is_empty() || matches!(item.kind.as_str(), "video" | "podcast") {
+            "在原站播放 ↗"
+        } else {
+            "打开原文 ↗"
+        };
+        actions.push((label.into(), item.url.clone()));
     }
     for (label, url) in actions {
         card = card.child(
@@ -2726,67 +1802,44 @@ fn no_reader_card(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
     card
 }
 
-fn reader_body(s: &AppState, k: &Kit, body: &str, tab_key: &str) -> El {
-    if body.trim().is_empty() {
-        return text("这篇正文还没有缓存。同步或联网打开后会保存到本地。")
-            .font(body_style())
-            .color(k.c.text_muted)
-            .wrap();
+// The view rebuilds on each scroll event. Convert just the open document,
+// and invalidate on content changes even when the tab and article are unchanged.
+fn reader_markdown(s: &AppState, body: &str) -> String {
+    if !crate::html::looks_like_html(body) {
+        return body.into();
     }
-    if crate::html::looks_like_html(body) {
-        let mut html;
-        if let Some(item) = s.items.iter().find(|it| it.id == s.open_id) {
-            let mut doc = crate::html::parse_html_cached(&format!("{}:{}:{}", s.open_id, tab_key, fnv_key(body)), body);
-            crate::html::strip_duplicate_title(&mut doc, &item.title);
-            html = crate::html::html_to_markdown(body);
-            if let Some(first) = doc.blocks.first() {
-                let _ = first;
-            }
-            // Drop a leading markdown heading that repeats the header title.
-            let title = item.title.trim();
-            if !title.is_empty() {
-                let marker = format!("# {title}");
-                if html.trim_start().starts_with(&marker) {
-                    html = html.trim_start().replacen(&marker, "", 1);
-                }
-            }
-        } else {
-            html = crate::html::html_to_markdown(body);
+    let mut cache = s.reader_html.borrow_mut();
+    if let Some((html, markdown)) = cache.as_ref() {
+        if html == body {
+            return markdown.clone();
         }
-        let _ = tab_key;
-        let mut doc = crate::html::parse_html_cached(&format!("{}:{}:{}", s.open_id, tab_key, fnv_key(body)), body);
-        if let Some(item) = s.items.iter().find(|it| it.id == s.open_id) {
-            crate::html::strip_duplicate_title(&mut doc, &item.title);
-        }
-        if html.trim().is_empty() {
-            return render_html_doc(s, k, &doc);
-        }
-        let style = reader_md_style(s, k);
-        return col().w_full().gap(12.0).child(
-            Markdown::new(html)
-                .key(format!("html-{}-{}-{}", s.open_id, s.reader_tab, s.reader_font))
-                .style(style)
-                .selectable(true)
-                .windowed(true)
-                .missing_image(MissingImage::AltText)
-                .images(|src| md_images().lock().ok().and_then(|m| m.get(src).cloned()))
-                .image_frame(|el, frame| {
-                    let src = frame.src.to_string();
-                    let alt = frame.alt.to_string();
-                    el.on_press(move |s: &mut AppState| {
-                        s.lightbox = Some((src.clone(), alt.clone()));
-                    })
-                })
-                .on_link(|s: &mut AppState, url| request_open_external(s, url, "正文链接"))
-                .build(k),
-        );
     }
-    let style = reader_md_style(s, k);
-    Markdown::new(body.to_string())
+    let markdown = crate::html::html_to_markdown(body);
+    *cache = Some((body.into(), markdown.clone()));
+    markdown
+}
+
+fn reader_body(s: &AppState, k: &Kit, body: &str, title: &str) -> El {
+    let mut source = reader_markdown(s, body);
+    if source.trim().is_empty() && crate::html::looks_like_html(body) {
+        let mut doc = crate::html::parse_html(body);
+        crate::html::strip_duplicate_title(&mut doc, title);
+        return render_html_doc(s, k, &doc);
+    }
+    // Only remove a whole duplicate heading. The translated title can
+    // legitimately start with the source title and contain extra text.
+    let trimmed = source.trim_start();
+    if let Some((heading, rest)) = trimmed.split_once('\n') {
+        if !title.is_empty() && heading.strip_prefix("# ").map(str::trim) == Some(title.trim()) {
+            source = rest.trim_start().to_string();
+        }
+    }
+    Markdown::new(source)
         .key(format!("md-{}-{}-{}", s.open_id, s.reader_tab, s.reader_font))
-        .style(style)
+        .style(reader_md_style(s, k))
         .selectable(true)
         .windowed(true)
+        .wrap_anywhere(true)
         .missing_image(MissingImage::AltText)
         .images(|src| md_images().lock().ok().and_then(|m| m.get(src).cloned()))
         .image_frame(|el, frame| {
@@ -2958,14 +2011,6 @@ fn html_table_row(s: &AppState, cells: &[String], k: &Kit, header: bool) -> El {
     r
 }
 
-fn body_starts_with_title(body: &str, title: &str) -> bool {
-    let Some(line) = body.lines().find(|line| !line.trim().is_empty()) else {
-        return false;
-    };
-    let heading = line.trim().trim_start_matches('#').trim();
-    !title.is_empty() && (heading == title || line.contains(title))
-}
-
 fn topics_view(s: &AppState, k: &Kit) -> El {
     let mut list = col().w_full().gap(12.0).padding(24.0).max_w(920.0);
     if s.topics.is_empty() {
@@ -3030,11 +2075,7 @@ fn topic_detail(s: &AppState, k: &Kit) -> El {
     let ids = topic.map(|t| t.items.clone()).unwrap_or_default();
     let mut timeline = col().gap(0.0).w_full();
     if ids.is_empty() {
-        timeline = timeline.child(
-            text("这个主题还没有关联文章。")
-                .font(body_style())
-                .color(k.c.text_muted),
-        );
+        timeline = timeline.child(text("这个主题还没有关联文章。").font(body_style()).color(k.c.text_muted));
     }
     let last = ids.len().saturating_sub(1);
     for (index, id) in ids.into_iter().enumerate() {
@@ -3045,18 +2086,14 @@ fn topic_detail(s: &AppState, k: &Kit) -> El {
                 .gap(4.0)
                 .padding(14.0)
                 .radius(12.0)
-                .fill(card_fill(s, k))
+                .fill(if s.selected_id == id { k.alpha(k.c.text_accent, 0.08) } else { card_fill(s, k) })
                 .border(1.0, hairline(s, k))
                 .hover_fill(k.c.hover)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| open_article(s, &open_id, tx))
                 .child(text(item.date.clone()).font(meta_style()).color(k.c.text_muted))
                 .child(text(item.title.clone()).font(title_style()).color(k.c.text_strong).wrap())
                 .child(text(crate::labels::source_label(&item.source)).font(meta_style()).color(k.c.text_weak));
-            let body = if index == last {
-                card
-            } else {
-                col().grow(1.0).child(card).child(el().h(16.0))
-            };
+            let body = if index == last { card } else { col().grow(1.0).child(card).child(el().h(16.0)) };
             timeline = timeline.child(
                 row()
                     .key(format!("tl-{}", item.id))
@@ -3083,104 +2120,59 @@ fn topic_detail(s: &AppState, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .child(
-            row().px(24.0).py(4.0).gap(8.0).child(
-                Button::new("返回主题")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut AppState| s.page = Page::Topics)
-                    .build(k),
-            ).child(
-                Button::new("✎ 专题创作")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut AppState| open_topic_composer(s))
-                    .build(k),
-            ),
+            row()
+                .px(24.0)
+                .py(4.0)
+                .gap(8.0)
+                .child(
+                    Button::new("返回主题")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.page = Page::Topics)
+                        .build(k),
+                )
+                .child(
+                    Button::new("✎ 专题创作")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| open_topic_composer(s))
+                        .build(k),
+                ),
         )
         .child(
             col()
                 .key("topic-scroll")
+                .on_mount(|s: &mut AppState, tx| {
+                    if s.reading.origin == Page::Topic && !s.selected_id.is_empty() {
+                        tx.scroll_center_unless_visible_in_instant("topic-scroll", format!("tl-{}", s.selected_id));
+                    }
+                    tx.live_only();
+                })
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .child(
-                    col()
-                        .w_full()
-                        .items_center()
-                        .child(
-                            col()
-                                .w_full()
-                                .max_w(760.0)
-                                .gap(14.0)
-                                .px(28.0)
-                                .py(8.0)
-                                .child(text(updated).font(meta_style()).color(k.c.text_muted))
-                                .child(text(title).font(reader_title_style()).color(k.c.text_strong).wrap())
-                                .child(
-                                    Markdown::new(narrative)
-                                        .key(format!("topic-md-{}", s.open_topic))
-                                        .selectable(true)
-                                        .on_link(|s: &mut AppState, url| request_open_external(s, url, "正文链接"))
-                                        .build(k),
-                                )
-                                .child(text("相关文章").font(TextStyle::new(13.0, 620.0).lh(18.0)).color(k.c.text_strong))
-                                .child(timeline)
-                                .child(el().h(24.0)),
-                        ),
+                    col().w_full().items_center().child(
+                        col()
+                            .w_full()
+                            .max_w(760.0)
+                            .gap(14.0)
+                            .px(28.0)
+                            .py(8.0)
+                            .child(text(updated).font(meta_style()).color(k.c.text_muted))
+                            .child(text(title).font(reader_title_style()).color(k.c.text_strong).wrap())
+                            .child(
+                                Markdown::new(narrative)
+                                    .key(format!("topic-md-{}", s.open_topic))
+                                    .selectable(true)
+                                    .on_link(|s: &mut AppState, url| request_open_external(s, url, "正文链接"))
+                                    .build(k),
+                            )
+                            .child(text("相关文章").font(TextStyle::new(13.0, 620.0).lh(18.0)).color(k.c.text_strong))
+                            .child(timeline)
+                            .child(el().h(24.0)),
+                    ),
                 ),
-        )
-}
-
-fn todo_view(s: &AppState, k: &Kit) -> El {
-    let mut list = col().w_full().gap(10.0).padding(24.0).max_w(860.0);
-    let live: Vec<&TodoItem> = s.todos.iter().filter(|t| !t.deleted).collect();
-    if live.is_empty() {
-        list = list.child(text("还没有书签。在文章里按 B，或点「加入书签」。").font(body_style()).color(k.c.text_weak).wrap());
-    }
-    for todo in live {
-        let id = todo.id.clone();
-        let feed = if todo.feed_id.is_empty() { todo.id.clone() } else { todo.feed_id.clone() };
-        let selected = s.selected_id == feed;
-        list = list.child(
-            row()
-                .key(format!("todo-{}", todo.id))
-                .w_full()
-                .gap(12.0)
-                .items_center()
-                .padding(14.0)
-                .radius(12.0)
-                .fill(if selected { k.alpha(k.c.text_accent, 0.10) } else { card_fill(s, k) })
-                .border(1.0, if selected { k.c.border_focus } else { hairline(s, k) })
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(4.0)
-                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            s.selected_id = feed.clone();
-                            open_article(s, &feed, tx);
-                        })
-                        .child(text(todo.title.clone()).font(title_style()).color(k.c.text_strong).wrap())
-                        .child(text(format!("{} · {}", todo.date, todo.status)).font(meta_style()).color(k.c.text_muted)),
-                )
-                .child(
-                    Button::new("移除")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut AppState| remove_bookmark(s, &id))
-                        .build(k),
-                ),
-        );
-    }
-    col()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(
-            col()
-                .key("todo-scroll")
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(col().w_full().items_center().child(list)),
         )
 }
 
@@ -3238,32 +2230,30 @@ fn settings_view(s: &AppState, k: &Kit) -> El {
                         .build(k),
                 ),
         );
-    let appearance = col().gap(10.0).child(
-        Switch::new(s.dark)
-            .label("深色外观")
-            .on_toggle_tx(|s: &mut AppState, tx: &mut Tx| toggle_theme(s, tx))
-            .build(k),
-    ).child(
-        Switch::new(s.confirm_external)
-            .label("跳到外站前弹窗确认")
-            .on_toggle(|s: &mut AppState| {
-                s.confirm_external = !s.confirm_external;
-                if !s.demo {
-                    if let Ok(db) = Db::open(&s.home) {
-                        let _ = db.set_meta("confirm_external", if s.confirm_external { "1" } else { "0" });
-                    }
-                }
-            })
-            .build(k),
-    );
-    let cache_dir = col()
+    let appearance = col()
         .gap(10.0)
         .child(
-            text(format!("当前缓存目录 {}", s.home.display()))
-                .font(body_style())
-                .color(k.c.text_weak)
-                .wrap(),
+            Switch::new(s.dark)
+                .label("深色外观")
+                .on_toggle_tx(|s: &mut AppState, tx: &mut Tx| toggle_theme(s, tx))
+                .build(k),
         )
+        .child(
+            Switch::new(s.confirm_external)
+                .label("跳到外站前弹窗确认")
+                .on_toggle(|s: &mut AppState| {
+                    s.confirm_external = !s.confirm_external;
+                    if !s.demo {
+                        if let Ok(db) = Db::open(&s.home) {
+                            let _ = db.set_meta("confirm_external", if s.confirm_external { "1" } else { "0" });
+                        }
+                    }
+                })
+                .build(k),
+        );
+    let cache_dir = col()
+        .gap(10.0)
+        .child(text(format!("当前缓存目录 {}", s.home.display())).font(body_style()).color(k.c.text_weak).wrap())
         .child(
             text(if cache_dir_overridden() {
                 "当前路径由 --cache-dir 或环境变量指定，设置里的切换会在去掉覆盖后生效。"
@@ -3334,6 +2324,7 @@ fn settings_view(s: &AppState, k: &Kit) -> El {
         )
         .child(
             Button::new("同步阅读版")
+                .disabled(s.caching || s.syncing)
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| start_reader_sync(s))
@@ -3341,12 +2332,23 @@ fn settings_view(s: &AppState, k: &Kit) -> El {
         )
         .child(
             Button::new("预缓存全部未读")
+                .disabled(s.caching || s.syncing)
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| {
-                    s.precache_all = true;
-                    s.precache_n = s.items.len() as u32;
-                    start_sync(s, true);
+                    let ids: Vec<_> = s
+                        .items
+                        .iter()
+                        .filter(|it| !s.read.get(&it.id).is_some_and(|r| r.read))
+                        .map(|it| it.id.clone())
+                        .collect();
+                    let n = ids.len();
+                    if n > 0 {
+                        start_reading_cache(s, ids, n, false);
+                    } else {
+                        s.toast = "没有未读文章".into();
+                        s.toast_until = now_ms() + 2400;
+                    }
                 })
                 .build(k),
         )
@@ -3374,13 +2376,23 @@ fn settings_view(s: &AppState, k: &Kit) -> El {
         .child(
             row().child(
                 Button::new("立即预缓存")
+                    .disabled(s.caching || s.syncing)
                     .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut AppState| {
-                        if let Ok(n) = s.precache_edit.text.trim().parse::<u32>() {
-                            s.precache_n = n.clamp(1, 200);
+                        let Ok(n) = s.precache_edit.text.trim().parse::<u32>() else {
+                            s.toast = "请输入 1 到 200 之间的篇数".into();
+                            s.toast_until = now_ms() + 2500;
+                            return;
+                        };
+                        s.precache_n = n.clamp(1, 200);
+                        s.precache_edit = TextEdit::new(s.precache_n.to_string());
+                        if !s.demo {
+                            if let Ok(db) = Db::open(&s.home) {
+                                let _ = db.set_meta("precache_n", &s.precache_n.to_string());
+                            }
                         }
-                        start_sync(s, true);
+                        start_reading_cache(s, visible_ids(s), s.precache_n as usize, false);
                     })
                     .build(k),
             ),
@@ -3405,92 +2417,74 @@ fn settings_view(s: &AppState, k: &Kit) -> El {
                     .build(k),
             ),
         );
-    col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(
-            col()
-                .key("settings-scroll")
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(
-                    col()
-                        .w_full()
-                        .items_center()
-                        .child(
-                            col()
-                                .w_full()
-                                .max_w(680.0)
-                                .gap(10.0)
-                                .padding(18.0)
-                                .child(settings_section(
-                                    s,
-                                    k,
-                                    "服务器连接",
-                                    "主站是 kufeed.app，镜像是 kufeed.pages.dev。保存后下次同步使用新地址。",
-                                    server,
-                                ))
-                                .child(settings_section(
-                                    s,
-                                    k,
-                                    "外观与主题",
-                                    "浅色和深色都会保持正文对比。也可以按 D 切换。",
-                                    appearance,
-                                ))
-                                .child(settings_section(
-                                    s,
-                                    k,
-                                    "缓存目录",
-                                    "数据库、登录会话和图片都放在这个目录。目标目录为空时会复制现有缓存。",
-                                    cache_dir,
-                                ))
-                                .child(settings_section(
-                                    s,
-                                    k,
-                                    "离线与缓存管理",
-                                    "预缓存会把最近文章和书签的摘要、正文和配图放到本地。",
-                                    cache,
-                                ))
-                                .child(settings_section(
-                                    s,
-                                    k,
-                                    "账号",
-                                    "退出后仍可阅读已经缓存在这台电脑上的文章。",
-                                    account,
-                                )),
-                        ),
-                ),
-        )
+    col().w_full().grow(1.0).min_h(0.0).child(
+        col().key("settings-scroll").grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(
+            col().w_full().items_center().child(
+                col()
+                    .w_full()
+                    .max_w(680.0)
+                    .gap(10.0)
+                    .padding(18.0)
+                    .child(settings_section(
+                        s,
+                        k,
+                        "服务器连接",
+                        "主站为 kufeed.app，镜像为 kufeed.pages.dev。切换后需重新登录。",
+                        server,
+                    ))
+                    .child(settings_section(
+                        s,
+                        k,
+                        "外观与主题",
+                        "浅色和深色都会保持正文对比。也可以按 D 切换。",
+                        appearance,
+                    ))
+                    .child(settings_section(
+                        s,
+                        k,
+                        "缓存目录",
+                        "数据库、登录会话和图片都放在这个目录。目标目录为空时会复制现有缓存。",
+                        cache_dir,
+                    ))
+                    .child(settings_section(
+                        s,
+                        k,
+                        "离线与缓存管理",
+                        "优先缓存正在阅读的文章和列表前面的内容。关闭自动预缓存也会停止相邻文章预取。",
+                        cache,
+                    ))
+                    .child(settings_section(s, k, "账号", "退出后保留本地缓存，重新登录后可继续阅读。", account)),
+            ),
+        ),
+    )
 }
 
-fn shortcuts_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
-    let mut body = col().gap(16.0).w_full();
-    for (group, rows) in keys::SHORTCUT_GROUPS {
-        let mut section = col().gap(6.0).child(
-            text((*group).to_string())
-                .font(TextStyle::new(13.0, 650.0).lh(18.0))
-                .color(k.c.text_strong),
-        );
-        for (keys_label, action) in *rows {
-            section = section.child(
-                row()
-                    .w_full()
-                    .gap(12.0)
-                    .items_center()
-                    .child(el().w(168.0).child(keycap(keys_label, k)))
-                    .child(text((*action).to_string()).font(body_style()).color(k.c.text_weak)),
-            );
+fn shortcuts_dialog(k: &Kit, overlays: &mut Vec<El>) {
+    let mut body = row().gap(24.0).w_full();
+    for groups in keys::SHORTCUT_GROUPS.chunks(2) {
+        let mut column = col().gap(18.0).w(0.0).grow(1.0);
+        for (group, rows) in groups {
+            let mut section =
+                col().gap(6.0).child(text(*group).font(TextStyle::new(14.0, 650.0).lh(22.0)).color(k.c.text_strong));
+            for (keys_label, action) in *rows {
+                section = section.child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .items_center()
+                        .child(el().w(138.0).child(keycap(keys_label, k)))
+                        .child(text(*action).font(body_style()).color(k.c.text_weak).shrink().wrap()),
+                );
+            }
+            column = column.child(section);
         }
-        body = body.child(section);
+        body = body.child(column);
     }
-    let _ = s;
     Dialog::new("shortcuts", "快捷键一览")
-        .description("输入框获得焦点时，单键快捷键不会触发。Esc 仍可关闭。")
+        .description("输入时暂停单键快捷键。按 Esc 退出输入。")
         .open(true)
         .fit()
-        .width(560.0)
+        .width(884.0)
         .body_padded(true)
         .body_scrollable(true)
         .on_close(|s: &mut AppState| s.shortcuts_open = false)
@@ -3588,6 +2582,7 @@ fn cache_creator_images(s: &mut AppState) {
     let server = s.server.clone();
     let home = s.home.clone();
     let image_max = s.image_max;
+    let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
         if let (Ok(mut client), Ok(db)) = (Client::new(server, jar), Db::open(&home)) {
@@ -3595,7 +2590,11 @@ fn cache_creator_images(s: &mut AppState) {
                 let _ = sync::fetch_image(&mut client, &db, &url, image_max);
             }
         }
-        handle.update(|s, _| load_creator_disk_images(s));
+        handle.update(move |s, _| {
+            if s.signed_in && s.session_id == session {
+                load_creator_disk_images(s);
+            }
+        });
     });
 }
 
@@ -3629,6 +2628,7 @@ fn refresh_creator(s: &mut AppState) {
     let Some(handle) = s.handle.clone() else { return };
     let server = s.server.clone();
     let home = s.home.clone();
+    let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
         let result = (|| {
@@ -3636,21 +2636,26 @@ fn refresh_creator(s: &mut AppState) {
             let db = Db::open(&home).map_err(|e| e.to_string())?;
             sync::pull_creator(&mut client, &db)
         })();
-        handle.update(move |s, _| match result {
-            Ok(state) => {
-                s.creator = state;
-                s.creator_forbidden = false;
-                cache_creator_images(s);
-                load_creator_disk_images(s);
+        handle.update(move |s, _| {
+            if !s.signed_in || s.session_id != session {
+                return;
             }
-            Err(err) if err.contains("管理员") => {
-                s.creator_forbidden = true;
-                s.toast = err;
-                s.toast_until = now_ms() + 3000;
-            }
-            Err(err) => {
-                s.toast = err;
-                s.toast_until = now_ms() + 3000;
+            match result {
+                Ok(state) => {
+                    s.creator = state;
+                    s.creator_forbidden = false;
+                    cache_creator_images(s);
+                    load_creator_disk_images(s);
+                }
+                Err(err) if err.contains("管理员") => {
+                    s.creator_forbidden = true;
+                    s.toast = err;
+                    s.toast_until = now_ms() + 3000;
+                }
+                Err(err) => {
+                    s.toast = err;
+                    s.toast_until = now_ms() + 3000;
+                }
             }
         });
     });
@@ -3668,29 +2673,37 @@ fn post_creator_action(s: &mut AppState, body: serde_json::Value, ok_toast: &str
     let toast = ok_toast.to_string();
     s.toast = "正在提交创作…".into();
     s.toast_until = now_ms() + 4000;
+    let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
         let result = (|| {
             let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
             let db = Db::open(&home).map_err(|e| e.to_string())?;
             let state = sync::post_creator(&mut client, &db, &body)?;
-            let _ = client.jar.save(&cookie_path(&home));
-            Ok::<_, String>(state)
+            Ok::<_, String>((state, client.jar))
         })();
-        handle.update(move |s, _| match result {
-            Ok(state) => {
-                s.creator = state;
-                s.composer_open = false;
-                s.composer_error.clear();
-                s.approve_task.clear();
-                s.toast = toast;
-                s.toast_until = now_ms() + 2400;
-                cache_creator_images(s);
+        handle.update(move |s, _| {
+            if !s.signed_in || s.session_id != session {
+                return;
             }
-            Err(err) => {
-                s.composer_error = err.clone();
-                s.toast = err;
-                s.toast_until = now_ms() + 4200;
+            match result {
+                Ok((state, jar)) => {
+                    if CookieJar::load(&cookie_path(&home)) != jar {
+                        let _ = jar.save(&cookie_path(&home));
+                    }
+                    s.creator = state;
+                    s.composer_open = false;
+                    s.composer_error.clear();
+                    s.approve_task.clear();
+                    s.toast = toast;
+                    s.toast_until = now_ms() + 2400;
+                    cache_creator_images(s);
+                }
+                Err(err) => {
+                    s.composer_error = err.clone();
+                    s.toast = err;
+                    s.toast_until = now_ms() + 4200;
+                }
             }
         });
     });
@@ -3747,6 +2760,7 @@ fn launch_composer_tasks(s: &mut AppState) {
     let Some(handle) = s.handle.clone() else { return };
     let server = s.server.clone();
     let home = s.home.clone();
+    let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
         let result = (|| {
@@ -3765,25 +2779,33 @@ fn launch_composer_tasks(s: &mut AppState) {
             }
             let mut last = None;
             for platform in platforms {
-                let body = crate::creator::create_task_body(&title, &platform, &style, &angle, &items, &snaps, &idea_ids);
+                let body =
+                    crate::creator::create_task_body(&title, &platform, &style, &angle, &items, &snaps, &idea_ids);
                 last = Some(sync::post_creator(&mut client, &db, &body)?);
             }
-            let _ = client.jar.save(&cookie_path(&home));
-            last.ok_or_else(|| "没有创建任务".to_string())
+            last.map(|state| (state, client.jar)).ok_or_else(|| "没有创建任务".to_string())
         })();
-        handle.update(move |s, _| match result {
-            Ok(state) => {
-                s.creator = state;
-                s.composer_open = false;
-                s.page = Page::Creator;
-                s.creator_tab = 1;
-                s.toast = "已发起创作".into();
-                s.toast_until = now_ms() + 2400;
+        handle.update(move |s, _| {
+            if !s.signed_in || s.session_id != session {
+                return;
             }
-            Err(err) => {
-                s.composer_error = err.clone();
-                s.toast = err;
-                s.toast_until = now_ms() + 4200;
+            match result {
+                Ok((state, jar)) => {
+                    if CookieJar::load(&cookie_path(&home)) != jar {
+                        let _ = jar.save(&cookie_path(&home));
+                    }
+                    s.creator = state;
+                    s.composer_open = false;
+                    s.page = Page::Creator;
+                    s.creator_tab = 1;
+                    s.toast = "已发起创作".into();
+                    s.toast_until = now_ms() + 2400;
+                }
+                Err(err) => {
+                    s.composer_error = err.clone();
+                    s.toast = err;
+                    s.toast_until = now_ms() + 4200;
+                }
             }
         });
     });
@@ -4128,7 +3150,7 @@ fn task_card(s: &AppState, k: &Kit, task: &crate::creator::Task, active: bool) -
                 let rating = step as f64 * 0.5;
                 let on = (s.creator_rating - rating).abs() < 0.01;
                 stars = stars.child(
-                    Button::new(&format!("{rating}"))
+                    Button::new(format!("{rating}"))
                         .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| s.creator_rating = rating)
@@ -4213,44 +3235,18 @@ fn format_bytes(n: u64) -> String {
     }
 }
 
-fn open_people_item(s: &mut AppState, item_id: &str, feed: &str, url: &str, tx: &mut Tx) {
-    s.reader_from_people = true;
-    if !feed.is_empty() && s.items.iter().any(|it| it.id == feed) {
-        open_article(s, feed, tx);
-        s.reader_from_people = true;
-        return;
-    }
-    if !feed.is_empty() {
-        open_article(s, feed, tx);
-        s.reader_from_people = true;
-        return;
-    }
-    s.open_id = item_id.to_string();
-    s.page = Page::Reader;
-    s.reader_tab = 0;
-    if let Some(item) = s.people.items.iter().find(|it| it.id == item_id) {
-        if !item.gist.is_empty() {
-            s.docs.insert((item_id.to_string(), "sum".into()), format!("<p>{}</p>", item.gist));
-        }
-    }
-    if let Ok(db) = Db::open(&s.home) {
-        if let Ok(docs) = db.load_documents_for(item_id) {
-            s.docs.extend(docs);
-        }
-    }
-    fetch_people_article(s, item_id, url);
-}
-
 fn fetch_people_article(s: &mut AppState, id: &str, url: &str) {
     if s.demo || url.is_empty() {
         return;
     }
     let Some(handle) = s.handle.clone() else { return };
+    s.reader_loading = true;
     let id = id.to_string();
     let url = url.to_string();
     let server = s.server.clone();
     let home = s.home.clone();
     let image_max = s.image_max;
+    let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
         let result = (|| {
@@ -4262,6 +3258,10 @@ fn fetch_people_article(s: &mut AppState, id: &str, url: &str) {
             Ok::<_, String>(())
         })();
         handle.update(move |s, _| {
+            if s.session_id != session || s.page != Page::Reader || s.open_id != id {
+                return;
+            }
+            s.reader_loading = false;
             if let Ok(db) = Db::open(&s.home) {
                 if let Ok(docs) = db.load_documents_for(&s.open_id) {
                     s.docs.extend(docs);
@@ -4296,6 +3296,7 @@ fn translate_open_article(s: &mut AppState) {
     let home = s.home.clone();
     s.toast = "正在翻译…".into();
     s.toast_until = now_ms() + 8000;
+    let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
         let result = (|| {
@@ -4313,81 +3314,72 @@ fn translate_open_article(s: &mut AppState) {
                 return Err("翻译没有返回正文".into());
             }
             let db = Db::open(&home).map_err(|e| e.to_string())?;
-            let html = zh
-                .split("\n\n")
-                .map(|p| format!("<p>{}</p>", p.replace('<', "&lt;")))
-                .collect::<String>();
+            let html = zh.split("\n\n").map(|p| format!("<p>{}</p>", p.replace('<', "&lt;"))).collect::<String>();
             db.put_document(&id, "zh", &html).map_err(|e| e.to_string())?;
             Ok::<_, String>(())
         })();
-        handle.update(move |s, _| match result {
-            Ok(()) => {
-                if let Ok(db) = Db::open(&s.home) {
-                    if let Ok(docs) = db.load_documents_for(&s.open_id) {
-                        s.docs.extend(docs);
-                    }
-                }
-                s.toast = "已译成中文".into();
-                s.toast_until = now_ms() + 2200;
+        handle.update(move |s, _| {
+            if s.session_id != session || s.page != Page::Reader || s.open_id != id {
+                return;
             }
-            Err(err) => {
-                s.toast = err;
-                s.toast_until = now_ms() + 3600;
+            match result {
+                Ok(()) => {
+                    if let Ok(db) = Db::open(&s.home) {
+                        if let Ok(docs) = db.load_documents_for(&s.open_id) {
+                            s.docs.extend(docs);
+                        }
+                    }
+                    s.toast = "已译成中文".into();
+                    s.toast_until = now_ms() + 2200;
+                }
+                Err(err) => {
+                    s.toast = err;
+                    s.toast_until = now_ms() + 3600;
+                }
             }
         });
     });
 }
 
-fn open_article(s: &mut AppState, id: &str, tx: &mut Tx) {
-    s.reader_from_people = false;
-    s.open_id = id.to_string();
-    s.page = Page::Reader;
-    s.reader_tab = 0;
-    s.reader_opened_at = now_ms();
-    s.comments_open = false;
-    s.toc_open = false;
-    if let Ok(db) = Db::open(&s.home) {
-        if let Ok(docs) = db.load_documents_for(id) {
-            s.docs.extend(docs);
-        }
-        let tab = reader_tab_keys(s).first().cloned().unwrap_or_else(|| "sum".into());
-        if let Ok(Some(y)) = db.reader_pos(id, &tab) {
-            s.restore_y = Some(y);
-            tx.scroll_to_y("reader-scroll", y);
-        }
-    }
-    load_disk_images(s);
-    if !s.demo {
-        fetch_open_article(s);
-    }
-}
 
 fn set_read_local(s: &mut AppState, id: &str, read: bool, how: &str) {
     let at = now_ms();
-    s.read.insert(
-        id.to_string(),
-        ReadRec {
-            read,
-            at,
-            how: how.into(),
-            dirty: true,
-        },
-    );
     if !s.demo {
-        if let Ok(db) = Db::open(&s.home) {
-            let _ = db.set_read(id, read, at, how);
+        if let Err(err) = Db::open(&s.home).and_then(|db| db.set_read(id, read, at, how)) {
+            s.toast = format!("已读状态保存失败，{err}");
+            s.toast_until = at + 3500;
+            if how == "auto" {
+                s.reader_opened_at = at;
+            }
+            return;
+        }
+        s.jobs.edited();
+    }
+    if read
+        && s.page == Page::Feed
+        && s.filter == Filter::Unread
+        && s.selected_id == id
+        && s.search.text.trim().is_empty()
+    {
+        let ids = visible_ids(s);
+        if let Some(i) = ids.iter().position(|item| item == id) {
+            s.selected_id =
+                ids.get(i + 1).or_else(|| i.checked_sub(1).and_then(|n| ids.get(n))).cloned().unwrap_or_default();
         }
     }
+    s.read.insert(id.to_owned(), ReadRec { read, at, how: how.into(), dirty: true });
 }
 
 fn action_id(s: &AppState) -> String {
-    if s.page == Page::Reader && !s.open_id.is_empty() {
+    if s.page == Page::Reader {
         return s.open_id.clone();
     }
-    if !s.selected_id.is_empty() {
-        return s.selected_id.clone();
+    let ids = list_ids(s);
+    if ids.contains(&s.selected_id) {
+        s.selected_id.clone()
+    } else {
+        ids.into_iter().next().unwrap_or_default()
     }
-    visible_ids(s).first().cloned().unwrap_or_default()
 }
 
 fn toggle_theme(s: &mut AppState, tx: &mut Tx) {
@@ -4409,106 +3401,28 @@ fn toggle_read(s: &mut AppState) {
     if id.is_empty() {
         return;
     }
+    if s.page == Page::Done {
+        return library::mark_unread(s, &id);
+    }
     let next = !s.read.get(&id).map(|r| r.read).unwrap_or(false);
     set_read_local(s, &id, next, "manual");
-}
-
-fn toggle_bookmark_id(s: &mut AppState, id: &str) {
-    let prev = s.selected_id.clone();
-    s.selected_id = id.to_string();
-    toggle_bookmark(s);
-    s.selected_id = prev;
-}
-
-fn toggle_bookmark(s: &mut AppState) {
-    let id = action_id(s);
-    let Some(item) = s.items.iter().find(|it| it.id == id).cloned() else { return };
-    let exists = s.todos.iter().any(|t| !t.deleted && (t.id == id || t.feed_id == id));
-    if s.demo {
-        if exists {
-            s.todos.retain(|t| t.id != id);
-        } else {
-            s.todos.push(TodoItem {
-                id: id.clone(),
-                title: item.title,
-                category: item.category,
-                date: item.date,
-                url: item.url,
-                note: String::new(),
-                kind: item.kind,
-                feed_id: id,
-                source: "site".into(),
-                status: "todo".into(),
-                deleted: false,
-                added_at: now_ms(),
-                updated_at: now_ms(),
-                dirty: false,
-            });
-        }
-        return;
-    }
-    if let Ok(db) = Db::open(&s.home) {
-        if exists {
-            let _ = db.enqueue_todo(&crate::model::TodoOp::Remove { id: id.clone() });
-        } else {
-            let _ = db.enqueue_todo(&crate::model::TodoOp::Add {
-                item: draft_from_item(&item),
-            });
-        }
-        s.todos = db.load_todos().unwrap_or_default();
-    }
-}
-
-fn remove_bookmark(s: &mut AppState, id: &str) {
-    if s.demo {
-        s.todos.retain(|t| t.id != id);
-        return;
-    }
-    if let Ok(db) = Db::open(&s.home) {
-        let _ = db.enqueue_todo(&crate::model::TodoOp::Remove { id: id.to_string() });
-        s.todos = db.load_todos().unwrap_or_default();
-    }
 }
 
 fn precache_status_line(s: &AppState) -> String {
     if s.demo {
         return "演示数据已包含摘要、正文配图和观点样例。".into();
     }
-    if let Ok(db) = Db::open(&s.home) {
-        if let Ok(Some(status)) = db.meta("precache_status") {
-            if !status.is_empty() {
-                return status;
-            }
-        }
-        let people = db.meta("people_json").ok().flatten().is_some();
-        return if people {
-            "观点 people.json 已缓存在本地。全量预缓存会拉取未读摘要、加密分片和封面。".into()
-        } else {
-            "尚未缓存观点数据。同步或全量预缓存会拉取 /people.json、未读摘要、加密分片和封面。".into()
-        };
+    if s.caching {
+        return s.status.clone();
     }
-    "预缓存状态未知。".into()
-}
-
-fn persist_progress(s: &mut AppState) {
-    if s.demo || s.open_id.is_empty() {
-        return;
+    if s.jobs.last_cache.is_empty() {
+        return "尚无预缓存记录".into();
     }
-    let tab = reader_tab_keys(s)
-        .get(s.reader_tab)
-        .cloned()
-        .unwrap_or_else(|| "sum".into());
-    if let Ok(db) = Db::open(&s.home) {
-        let _ = db.set_reader_pos(&s.open_id, &tab, s.scroll_y);
-    }
+    s.jobs.last_cache.clone()
 }
 
 fn apply_cache_dir(s: &mut AppState, restore_default: bool) {
-    let target = if restore_default {
-        default_home()
-    } else {
-        PathBuf::from(s.cache_edit.text.trim())
-    };
+    let target = if restore_default { default_home() } else { PathBuf::from(s.cache_edit.text.trim()) };
     let prepared = match prepare_cache_dir(&target) {
         Ok(path) => path,
         Err(err) => {
@@ -4532,10 +3446,25 @@ fn apply_cache_dir(s: &mut AppState, restore_default: bool) {
         s.toast_until = now_ms() + 4000;
         return;
     }
-    s.home = if cache_dir_overridden() { app_home() } else { prepared };
-    s.cache_edit = TextEdit::new(s.home.to_string_lossy().to_string());
-    if let Ok(db) = Db::open(&s.home) {
-        reload_db(s, &db);
+    let root = if cache_dir_overridden() { app_home() } else { prepared };
+    let Ok(db) = profiles::open_current(&root) else {
+        s.toast = "无法打开目标目录的资料库".into();
+        s.toast_until = now_ms() + 4000;
+        return;
+    };
+    if db.home != s.home && !s.demo {
+        end_session(s);
+        s.home.clone_from(&db.home);
+        s.cache_edit = TextEdit::new(root.to_string_lossy().to_string());
+        s.server = DEFAULT_SERVER.into();
+        load_preferences(s, &db);
+        if !CookieJar::load(&cookie_path(&s.home)).is_empty() {
+            s.signed_in = true;
+            s.page = Page::Settings;
+            s.username_label = db.meta("username").ok().flatten().unwrap_or_default();
+            reload_db(s, &db);
+            start_sync(s, false);
+        }
     }
     s.toast = format!("已切换缓存目录 {}", s.home.display());
     s.toast_until = now_ms() + 4000;
@@ -4544,13 +3473,20 @@ fn apply_cache_dir(s: &mut AppState, restore_default: bool) {
 fn save_server(s: &mut AppState) {
     let next = s.server_edit.text.trim().trim_end_matches('/').to_string();
     if crate::api::origin_pair(&next).is_err() {
-        s.status = "服务器地址无效".into();
+        s.toast = "服务器地址无效".into();
+        s.toast_until = now_ms() + 3000;
         return;
     }
-    s.server = next;
+    if s.server != next {
+        if !s.demo {
+            end_session(s);
+            let _ = std::fs::remove_file(cookie_path(&s.home));
+        }
+        s.server = next;
+    }
     if !s.demo {
         if let Ok(db) = Db::open(&s.home) {
-            let _ = db.set_meta("server", &s.server);
+            let _ = db.set_meta("login_server", &s.server);
         }
     }
     s.status = format!("服务器已设为 {}", s.server);
@@ -4558,7 +3494,8 @@ fn save_server(s: &mut AppState) {
 
 fn save_image_max(s: &mut AppState) {
     let Ok(mb) = s.image_max_edit.text.trim().parse::<u64>() else {
-        s.status = "图片缓存上限需要是数字".into();
+        s.toast = "图片缓存上限需要是数字".into();
+        s.toast_until = now_ms() + 2400;
         return;
     };
     let mb = mb.clamp(16, 4096);
@@ -4571,7 +3508,8 @@ fn save_image_max(s: &mut AppState) {
             s.image_usage = db.image_usage().unwrap_or(0);
         }
     }
-    s.status = format!("图片缓存上限已设为 {mb} MB");
+    s.toast = format!("图片缓存上限已设为 {mb} MB");
+    s.toast_until = now_ms() + 2400;
 }
 
 fn clear_images(s: &mut AppState) {
@@ -4580,14 +3518,21 @@ fn clear_images(s: &mut AppState) {
         return;
     }
     if let Ok(db) = Db::open(&s.home) {
-        let _ = db.clear_images();
-        s.image_usage = 0;
-        s.images.clear();
-        publish_images(s);
+        if db.clear_images().is_ok() {
+            s.image_usage = 0;
+            reset_image_state(s);
+            s.toast = "图片缓存已清除".into();
+        } else {
+            s.toast = "无法清除图片缓存".into();
+        }
+        s.toast_until = now_ms() + 2400;
     }
 }
 
 fn start_login(s: &mut AppState) {
+    if s.link == Link::Syncing || s.page != Page::Login {
+        return;
+    }
     if s.demo {
         s.signed_in = true;
         s.page = Page::Feed;
@@ -4601,7 +3546,7 @@ fn start_login(s: &mut AppState) {
     }
     let Some(handle) = s.handle.clone() else { return };
     let server = s.server.clone();
-    let home = s.home.clone();
+    let root = app_home();
     s.link = Link::Syncing;
     s.login_error.clear();
     s.status = "正在登录".into();
@@ -4609,225 +3554,215 @@ fn start_login(s: &mut AppState) {
         let result = (|| {
             let mut client = Client::new(server, CookieJar::default()).map_err(|e| e.to_string())?;
             let account = sync::login(&mut client, &user, &pass)?;
-            client.jar.save(&cookie_path(&home)).map_err(|e| e.to_string())?;
-            if let Ok(db) = Db::open(&home) {
-                let _ = db.set_meta("username", &account.username);
-            }
-            Ok::<_, String>((account, client.jar))
+            let home = profiles::activate(&root, &account.username, &client.base, &client.jar)?;
+            Ok::<_, String>((account, home))
         })();
-        handle.update(move |s, _| match result {
-            Ok((account, _jar)) => {
+        handle.update(move |s, tx| match result {
+            Ok((account, home)) => {
+                s.home = home;
                 s.signed_in = true;
                 s.page = Page::Feed;
-                s.username_label = account.username;
+                s.username_label.clone_from(&account.username);
+                if let Ok(db) = Db::open(&s.home) {
+                    load_preferences(s, &db);
+                    reload_db(s, &db);
+                    ensure_selection(s);
+                }
                 s.password = TextEdit::default();
                 s.login_error.clear();
-                start_sync(s, true);
+                start_sync_for(s, true, Some(account));
             }
             Err(err) => {
                 s.link = Link::Offline;
                 s.login_error = err;
                 s.status = "登录失败".into();
                 s.page = Page::Login;
+                tx.focus_in("login-password", "input", true);
             }
         });
     });
 }
 
+fn end_session(s: &mut AppState) {
+    s.session_id += 1;
+    s.jobs = Jobs::default();
+    s.reading.cancel();
+    s.signed_in = false;
+    s.syncing = false;
+    s.caching = false;
+    s.page = Page::Login;
+    s.link = Link::Offline;
+    s.username_label.clear();
+    s.pending_external = None;
+    s.lightbox = None;
+    s.shortcuts_open = false;
+    s.composer_open = false;
+    s.approve_task.clear();
+    s.toast.clear();
+    s.open_id.clear();
+    s.search = TextEdit::default();
+    s.search_results = feed::Search::default();
+    s.selected_id.clear();
+    s.source.clear();
+    s.kind.clear();
+    s.category.clear();
+    s.deep_only = false;
+    s.filter = if s.hide_read { Filter::Unread } else { Filter::All };
+    s.role.clear();
+    s.progress.clear();
+    s.reader_loading = false;
+    s.reading.order.clear();
+    s.reading.resume_id.clear();
+    s.items.clear();
+    s.docs.clear();
+    s.reader_html.get_mut().take();
+    s.read.clear();
+    s.todos.clear();
+    s.todo_filter = TodoFilter::All;
+    s.topics.clear();
+    s.people = PeopleDoc::default();
+    s.people_person.clear();
+    s.people_topic.clear();
+    s.open_topic.clear();
+    s.creator_selected.clear();
+    s.creator = crate::creator::CreatorState::default();
+    reset_image_state(s);
+}
+
 fn start_logout(s: &mut AppState) {
-    if s.demo {
-        s.signed_in = false;
-        s.page = Page::Login;
-        return;
-    }
     let server = s.server.clone();
-    let home = s.home.clone();
-    let jar = CookieJar::load(&cookie_path(&home));
-    if let Some(handle) = s.handle.clone() {
+    end_session(s);
+    s.status = "已退出".into();
+    if !s.demo {
+        let path = cookie_path(&s.home);
+        let jar = CookieJar::load(&path);
+        let _ = std::fs::remove_file(path);
         std::thread::spawn(move || {
             if let Ok(mut client) = Client::new(server, jar) {
                 sync::logout(&mut client);
             }
-            let _ = std::fs::remove_file(cookie_path(&home));
-            handle.update(|s, _| {
-                s.signed_in = false;
-                s.page = Page::Login;
-                s.username_label.clear();
-                s.link = Link::Offline;
-                s.status = "已退出".into();
-            });
         });
     }
-    s.signed_in = false;
-    s.page = Page::Login;
 }
 
-fn start_sync(s: &mut AppState, precache_now: bool) {
-    if s.demo || headless_capture() || s.syncing {
+fn start_sync(s: &mut AppState, manual: bool) {
+    start_sync_for(s, manual, None);
+}
+
+fn start_sync_for(s: &mut AppState, manual: bool, login: Option<crate::model::Account>) {
+    if !s.signed_in || s.demo || headless_capture() || s.syncing || s.jobs.uploading {
         return;
     }
     let Some(handle) = s.handle.clone() else { return };
     s.syncing = true;
+    let reconnecting = s.link == Link::Offline;
     s.link = Link::Syncing;
     s.status = "正在同步".into();
     let server = s.server.clone();
     let home = s.home.clone();
     let image_max = s.image_max;
     let precache_n = s.precache_n as usize;
-    let auto = s.auto_precache || precache_now;
+    s.jobs.upload_after = None;
     s.last_sync_try = now_ms();
-    let prefer = {
-        let mut ids = visible_ids(s);
-        if !s.open_id.is_empty() {
-            ids.insert(0, s.open_id.clone());
-        }
-        ids.truncate(16);
-        ids
-    };
+    let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
         let outcome = (|| {
             let mut client = Client::new(server.clone(), jar).map_err(|e| e.to_string())?;
             let db = Db::open(&home).map_err(|e| e.to_string())?;
-            let outcome = sync::sync_all(&mut client, &db, precache_n, image_max, false);
-            let _ = client.jar.save(&cookie_path(&home));
-            Ok::<_, String>(outcome)
+            let updated = handle.clone();
+            let on_feed = |db: &Db| {
+                if let Ok(cards) = db.load_feed_cards() {
+                    updated.update(move |s, _| {
+                        if s.session_id == session && s.signed_in {
+                            s.items = cards;
+                            if s.page == Page::Feed {
+                                ensure_selection(s);
+                            }
+                            s.status = "推荐已更新，正在同步阅读记录".into();
+                            if s.page == Page::Feed {
+                                load_disk_images(s);
+                            }
+                        }
+                    });
+                }
+            };
+            let outcome = if let Some(account) = login {
+                sync::sync_account(&mut client, &db, account, on_feed)
+            } else {
+                sync::sync_all_with_feed(&mut client, &db, precache_n, image_max, false, on_feed)
+            };
+            let pending = db.has_pending().unwrap_or(false);
+            Ok::<_, String>((outcome, client.jar, pending))
         })();
-        let handle_bg = handle.clone();
-        let home_bg = home.clone();
-        let server_bg = server.clone();
         handle.update(move |s, _| {
+            if s.session_id != session || !s.signed_in || s.home != home || s.server != server {
+                return;
+            }
             s.syncing = false;
             s.last_sync_try = now_ms();
+            let outcome = outcome.map(|(out, jar, pending)| {
+                if pending && s.jobs.upload_after.is_none() {
+                    s.jobs.upload_after = Some(now_ms() + 30_000);
+                }
+                let path = cookie_path(&home);
+                if jar != CookieJar::load(&path) {
+                    let _ = jar.save(&path);
+                }
+                out
+            });
             match outcome {
                 Ok(out) if out.unauthorized => {
-                    s.signed_in = false;
-                    s.page = Page::Login;
-                    s.link = Link::Online;
+                    end_session(s);
+                    s.login_error = out.message.clone();
                     s.status = out.message;
                 }
                 Ok(out) => {
                     s.link = if out.online { Link::Online } else { Link::Offline };
                     s.status = out.message.clone();
-                    s.toast = out.message;
-                    s.toast_until = now_ms() + 4000;
+                    if manual {
+                        s.toast = out.message;
+                        s.toast_until = now_ms() + 2600;
+                    }
                     if let Some(account) = out.account {
                         s.username_label = account.username;
                         s.signed_in = true;
                     }
                     if let Ok(db) = Db::open(&s.home) {
-                        reload_db(s, &db);
+                        if s.items.is_empty() {
+                            reload_db(s, &db);
+                        } else {
+                            reload_state(s, &db);
+                        }
                     }
-                    load_disk_images(s);
-                    if auto && out.online {
-                        start_reading_cache(s, prefer, precache_n);
+                    if out.online && s.page == Page::Reader && (reconnecting || !reading::has_active_body(s)) {
+                        reading::prepare_open_article(s);
+                    } else {
+                        load_disk_images(s);
+                    }
+                    if !s.search.text.is_empty() {
+                        search_changed(s);
+                    }
+                    if s.page == Page::Feed {
+                        ensure_selection(s);
+                    }
+                    if s.auto_precache && out.online {
+                        let mut prefer = visible_ids(s);
+                        prefer.truncate(16);
+                        if s.page == Page::Reader {
+                            prefer.splice(
+                                0..0,
+                                std::iter::once(s.open_id.clone()).chain(s.reading.neighbors(&s.open_id)),
+                            );
+                        } else if !s.reading.resume_id.is_empty() {
+                            prefer.insert(0, s.reading.resume_id.clone());
+                        }
+                        start_reading_cache(s, prefer, precache_n, false);
                     }
                 }
                 Err(err) => {
                     s.link = Link::Offline;
                     s.status = format!("离线：{err}");
-                }
-            }
-        });
-        let _ = (handle_bg, home_bg, server_bg);
-    });
-}
-
-fn start_reading_cache(s: &mut AppState, prefer: Vec<String>, limit: usize) {
-    if s.demo || s.caching {
-        return;
-    }
-    let Some(handle) = s.handle.clone() else { return };
-    s.caching = true;
-    s.cache_done = 0;
-    s.cache_total = limit;
-    s.status = format!("正在按阅读顺序缓存正文 0/{limit}");
-    let server = s.server.clone();
-    let home = s.home.clone();
-    let image_max = s.image_max;
-    std::thread::spawn(move || {
-        let jar = CookieJar::load(&cookie_path(&home));
-        let result = (|| {
-            let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
-            let db = Db::open(&home).map_err(|e| e.to_string())?;
-            let progress = handle.clone();
-            sync::precache_reading_order(&mut client, &db, &prefer, limit, image_max, |done, total, _| {
-                progress.update(move |s, _| {
-                    s.cache_done = done;
-                    s.cache_total = total;
-                    s.status = format!("正在按阅读顺序缓存正文 {done}/{total}");
-                });
-            })
-        })();
-        handle.update(move |s, _| {
-            s.caching = false;
-            match result {
-                Ok(done) => {
-                    s.cache_done = done;
-                    s.status = format!("已同步 · 正文 {done}/{} ", s.cache_total);
-                    if let Ok(db) = Db::open(&s.home) {
-                        reload_db(s, &db);
-                    }
-                    load_disk_images(s);
-                }
-                Err(err) => {
-                    s.status = format!("目录已同步，正文缓存未完成：{err}");
-                }
-            }
-        });
-    });
-}
-
-fn start_reader_sync(s: &mut AppState) {
-    if s.demo || headless_capture() || s.caching {
-        return;
-    }
-    let Some(handle) = s.handle.clone() else { return };
-    s.caching = true;
-    s.cache_done = 0;
-    s.status = "同步阅读版 0/0".into();
-    let server = s.server.clone();
-    let home = s.home.clone();
-    let image_max = s.image_max;
-    let limit = s.items.len().max(1);
-    let prefer = {
-        let mut ids = visible_ids(s);
-        if !s.open_id.is_empty() {
-            ids.insert(0, s.open_id.clone());
-        }
-        ids
-    };
-    std::thread::spawn(move || {
-        let jar = CookieJar::load(&cookie_path(&home));
-        let result = (|| {
-            let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
-            let db = Db::open(&home).map_err(|e| e.to_string())?;
-            sync::refresh_reader_catalog(&mut client, &db)?;
-            let progress = handle.clone();
-            sync::precache_reading_order(&mut client, &db, &prefer, limit, image_max, |done, total, _| {
-                progress.update(move |s, _| {
-                    s.cache_done = done;
-                    s.cache_total = total;
-                    s.status = format!("同步阅读版 {done}/{total}");
-                });
-            })
-        })();
-        handle.update(move |s, _| {
-            s.caching = false;
-            match result {
-                Ok(done) => {
-                    s.status = format!("同步阅读版完成 {done}/{}", s.cache_total);
-                    s.toast = s.status.clone();
-                    s.toast_until = now_ms() + 3200;
-                    if let Ok(db) = Db::open(&s.home) {
-                        reload_db(s, &db);
-                    }
-                    load_disk_images(s);
-                }
-                Err(err) => {
-                    s.status = format!("同步阅读版失败：{err}");
-                    s.toast = s.status.clone();
-                    s.toast_until = now_ms() + 4200;
                 }
             }
         });
@@ -4841,6 +3776,10 @@ fn sync_open_reader(s: &mut AppState, extract_page: bool) {
         return;
     }
     let Some(handle) = s.handle.clone() else { return };
+    if s.reading.refreshing {
+        return;
+    }
+    s.reading.refreshing = true;
     let id = s.open_id.clone();
     let url = s
         .items
@@ -4853,6 +3792,9 @@ fn sync_open_reader(s: &mut AppState, extract_page: bool) {
     let home = s.home.clone();
     let image_max = s.image_max;
     s.status = if extract_page { "正在抓取原网页正文".into() } else { "正在同步这篇阅读版".into() };
+    s.toast.clone_from(&s.status);
+    s.toast_until = now_ms() + 1800;
+    let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
         let result: Result<(), String> = (|| {
@@ -4865,16 +3807,12 @@ fn sync_open_reader(s: &mut AppState, extract_page: bool) {
                 sync::fetch_external_article(&mut client, &db, &id, &url, image_max)?;
             } else {
                 sync::refresh_article(&mut client, &db, &id, image_max)?;
-                let missing = ["sum", "full", "web"]
-                    .iter()
-                    .all(|tab| db.document(&id, tab).ok().flatten().is_none());
+                let missing = ["sum", "full", "web"].iter().all(|tab| db.document(&id, tab).ok().flatten().is_none());
                 if missing && !url.is_empty() {
                     sync::fetch_external_article(&mut client, &db, &id, &url, image_max)?;
                 }
             }
-            let ready = ["sum", "full", "web"]
-                .iter()
-                .any(|tab| db.document(&id, tab).ok().flatten().is_some());
+            let ready = ["sum", "full", "web"].iter().any(|tab| db.document(&id, tab).ok().flatten().is_some());
             if ready {
                 Ok(())
             } else {
@@ -4882,6 +3820,10 @@ fn sync_open_reader(s: &mut AppState, extract_page: bool) {
             }
         })();
         handle.update(move |s, _| {
+            if s.session_id != session || s.page != Page::Reader || s.open_id != id {
+                return;
+            }
+            s.reading.refreshing = false;
             if let Ok(db) = Db::open(&s.home) {
                 if let Ok(docs) = db.load_documents_for(&s.open_id) {
                     s.docs.extend(docs);
@@ -4904,34 +3846,6 @@ fn sync_open_reader(s: &mut AppState, extract_page: bool) {
     });
 }
 
-fn fetch_open_article(s: &mut AppState) {
-    let Some(handle) = s.handle.clone() else { return };
-    let id = s.open_id.clone();
-    let server = s.server.clone();
-    let home = s.home.clone();
-    let image_max = s.image_max;
-    std::thread::spawn(move || {
-        let jar = CookieJar::load(&cookie_path(&home));
-        let result = (|| {
-            let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
-            let db = Db::open(&home).map_err(|e| e.to_string())?;
-            sync::fetch_article(&mut client, &db, &id, image_max)?;
-            let _ = client.jar.save(&cookie_path(&home));
-            Ok::<_, String>(())
-        })();
-        handle.update(move |s, _| {
-            if let Ok(db) = Db::open(&s.home) {
-                if let Ok(docs) = db.load_documents_for(&s.open_id) {
-                    s.docs.extend(docs);
-                }
-                load_disk_images(s);
-            }
-            if result.is_err() {
-                s.link = Link::Offline;
-            }
-        });
-    });
-}
 
 fn scene_login(s: &mut AppState) {
     load_demo(s);
@@ -4956,6 +3870,13 @@ fn scene_feed(s: &mut AppState) {
 fn scene_feed_dark(s: &mut AppState) {
     scene_feed(s);
     s.dark = true;
+}
+
+fn scene_resume(s: &mut AppState) {
+    scene_feed(s);
+    s.reading.resume_id = s.items[0].id.clone();
+    s.reading.resume_tab = "full".into();
+    s.reading.resume_pct = 42;
 }
 
 fn scene_external_prompt(s: &mut AppState) {
@@ -4995,6 +3916,8 @@ fn scene_topics(s: &mut AppState) {
 
 fn scene_settings(s: &mut AppState) {
     scene_feed(s);
+    s.home = PathBuf::from("~/Library/Application Support/每日推荐");
+    s.cache_edit = TextEdit::new(s.home.to_string_lossy().to_string());
     s.page = Page::Settings;
     s.image_usage = 128 * 1024 * 1024;
 }
@@ -5265,47 +4188,6 @@ fn scene_iter4_people(s: &mut AppState) {
     s.people_person = "ben-thompson".into();
 }
 
-fn reader_step(s: &mut AppState, delta: i32) -> bool {
-    let ids = visible_ids(s);
-    let Some(pos) = ids.iter().position(|id| id == &s.open_id) else {
-        return false;
-    };
-    let next = pos as i32 + delta;
-    if next < 0 || next >= ids.len() as i32 {
-        return false;
-    }
-    s.open_id = ids[next as usize].clone();
-    s.selected_id = s.open_id.clone();
-    s.reader_tab = 0;
-    s.reader_opened_at = now_ms();
-    true
-}
-
-fn move_selection(s: &mut AppState, delta: i32) -> Option<String> {
-    let ids = if s.page == Page::Todo {
-        s.todos
-            .iter()
-            .filter(|t| !t.deleted)
-            .map(|t| if t.feed_id.is_empty() { t.id.clone() } else { t.feed_id.clone() })
-            .collect::<Vec<_>>()
-    } else {
-        visible_ids(s)
-    };
-    if ids.is_empty() {
-        return None;
-    }
-    let current = if s.page == Page::Reader {
-        s.open_id.clone()
-    } else {
-        s.selected_id.clone()
-    };
-    let index = ids.iter().position(|id| id == &current).unwrap_or(0) as i32;
-    let next = (index + delta).clamp(0, ids.len() as i32 - 1) as usize;
-    let id = ids[next].clone();
-    s.selected_id = id.clone();
-    Some(id)
-}
-
 fn request_open_external(s: &mut AppState, url: &str, label: &str) {
     let url = url.trim();
     if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -5401,14 +4283,16 @@ fn external_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
         .build(k, overlays);
 }
 
-fn open_original(s: &mut AppState) {
-    let id = action_id(s);
-    let url = s
-        .items
-        .iter()
-        .find(|it| it.id == id)
+fn article_url(s: &AppState, id: &str) -> String {
+    item_by_id(s, id)
         .map(|it| it.url.clone())
-        .unwrap_or_default();
+        .or_else(|| s.people.items.iter().find(|it| it.id == id).map(|it| it.url.clone()))
+        .or_else(|| s.todos.iter().find(|it| it.id == id).map(|it| it.url.clone()))
+        .unwrap_or_default()
+}
+
+fn open_original(s: &mut AppState) {
+    let url = article_url(s, &action_id(s));
     if !url.is_empty() {
         request_open_external(s, &url, "原文");
     }
@@ -5416,13 +4300,28 @@ fn open_original(s: &mut AppState) {
 
 /// Apply a shortcut to navigation state. Returns true when the command changed something
 /// or was explicitly consumed.
+#[cfg(test)]
 pub(crate) fn apply_command(s: &mut AppState, command: Command) -> bool {
+    dispatch(s, command, &mut Tx::default())
+}
+
+fn dispatch(s: &mut AppState, command: Command, tx: &mut Tx) -> bool {
+    if s.pending_external.is_some() {
+        match command {
+            Command::Open => confirm_external_open(s),
+            Command::Escape | Command::Back => cancel_external_open(s),
+            _ => {}
+        }
+        return true;
+    }
+    if !s.signed_in || s.page == Page::Login {
+        return false;
+    }
+    if navigation::overlay_open(s) && !matches!(command, Command::Escape | Command::Back | Command::ToggleShortcuts) {
+        return false;
+    }
     match command {
         Command::Escape | Command::Back => {
-            if s.pending_external.is_some() {
-                cancel_external_open(s);
-                return true;
-            }
             if !s.approve_task.is_empty() {
                 s.approve_task.clear();
                 return true;
@@ -5441,17 +4340,14 @@ pub(crate) fn apply_command(s: &mut AppState, command: Command) -> bool {
             }
             if s.page == Page::Feed && !s.search.text.is_empty() && command == Command::Escape {
                 s.search = TextEdit::default();
-                ensure_selection(s);
+                search_changed(s);
                 return true;
             }
             if s.page == Page::Reader {
                 if command == Command::Back && s.reader_tab > 0 {
-                    s.reader_tab -= 1;
-                    return true;
+                    return switch_reader_tab(s, s.reader_tab - 1, tx);
                 }
-                persist_progress(s);
-                s.page = if s.reader_from_people { Page::Opinions } else { Page::Feed };
-                s.reader_from_people = false;
+                back_from_reader(s, tx);
                 return true;
             }
             if s.page == Page::Topic {
@@ -5460,33 +4356,19 @@ pub(crate) fn apply_command(s: &mut AppState, command: Command) -> bool {
             }
             false
         }
-        Command::Next => {
-            if s.page == Page::Reader {
-                reader_step(s, 1)
-            } else {
-                move_selection(s, 1).is_some()
-            }
-        }
-        Command::Prev => {
-            if s.page == Page::Reader {
-                reader_step(s, -1)
-            } else {
-                move_selection(s, -1).is_some()
-            }
+        Command::Next | Command::Prev | Command::ColumnLeft | Command::ColumnRight => {
+            navigation::move_selection(s, command, tx)
         }
         Command::Open => {
-            if s.pending_external.is_some() {
-                confirm_external_open(s);
-                return true;
-            }
             let id = action_id(s);
             if id.is_empty() || s.page == Page::Reader {
                 return false;
             }
-            s.open_id = id.clone();
-            s.selected_id = id.clone();
-            s.page = Page::Reader;
-            s.reader_tab = 0;
+            if s.page == Page::Todo {
+                open_todo(s, &id, tx);
+            } else {
+                open_article(s, &id, tx);
+            }
             true
         }
         Command::OpenOriginal => {
@@ -5495,69 +4377,47 @@ pub(crate) fn apply_command(s: &mut AppState, command: Command) -> bool {
         }
         Command::ToggleRead => {
             toggle_read(s);
+            if s.page == Page::Feed && s.filter == Filter::Unread {
+                ensure_selection(s);
+            }
             true
         }
         Command::ToggleBookmark => {
             toggle_bookmark(s);
+            if s.page == Page::Feed && s.filter == Filter::Bookmarked {
+                ensure_selection(s);
+            }
             true
         }
         Command::CopyLink => {
-            let url = if s.page == Page::Reader {
-                s.items.iter().find(|it| it.id == s.open_id).map(|it| it.url.clone()).unwrap_or_default()
-            } else {
-                s.items.iter().find(|it| it.id == s.selected_id).map(|it| it.url.clone()).unwrap_or_default()
-            };
+            let url = article_url(s, &action_id(s));
             copy_article_url(s, &url);
             true
         }
-        Command::TabSummary => {
-            if s.page == Page::Reader {
-                s.reader_tab = 0;
-                true
-            } else {
-                false
+        Command::PageScroll(_) | Command::ArticleStart | Command::ArticleEnd => {
+            if s.page != Page::Reader {
+                return false;
             }
-        }
-        Command::TabOriginal => {
-            if s.page == Page::Reader {
-                s.reader_tab = 1.min(reader_tab_keys(s).len().saturating_sub(1));
-                true
-            } else {
-                false
+            s.restore_y = None;
+            match command {
+                Command::PageScroll(n) => tx.scroll_page("reader-scroll", n),
+                Command::ArticleStart => tx.scroll_to_instant("reader-scroll", 0.0, 0.0),
+                _ => tx.scroll_to_bottom_instant("reader-scroll"),
             }
+            true
         }
-        Command::TabNext => {
-            if s.page == Page::Reader {
-                let n = reader_tab_keys(s).len();
-                if n == 0 || s.reader_tab + 1 >= n {
-                    return false;
-                }
-                s.reader_tab += 1;
-                true
-            } else {
-                false
-            }
-        }
-        Command::TabPrev => {
-            if s.page == Page::Reader && s.reader_tab > 0 {
-                s.reader_tab -= 1;
-                true
-            } else {
-                false
-            }
-        }
+        Command::TabSummary => switch_reader_tab(s, 0, tx),
+        Command::TabOriginal => switch_reader_tab(s, 1, tx),
+        Command::TabNext => switch_reader_tab(s, s.reader_tab + 1, tx),
+        Command::TabPrev => switch_reader_tab(s, s.reader_tab.saturating_sub(1), tx),
         Command::TabToggle => {
-            if s.page == Page::Reader {
-                let n = reader_tab_keys(s).len().max(1);
-                s.reader_tab = (s.reader_tab + 1) % n;
-                true
-            } else {
-                false
-            }
+            let n = reader_tab_keys(s).len().max(1);
+            switch_reader_tab(s, (s.reader_tab + 1) % n, tx)
         }
         Command::View(n) => {
             if s.page == Page::Reader {
                 persist_progress(s);
+                s.reading.cancel();
             }
             s.shortcuts_open = false;
             s.page = match n {
@@ -5566,14 +4426,19 @@ pub(crate) fn apply_command(s: &mut AppState, command: Command) -> bool {
                 4 => Page::Settings,
                 _ => Page::Feed,
             };
+            if s.page == Page::Feed {
+                ensure_selection(s);
+            }
             true
         }
         Command::FocusSearch => {
             if s.page == Page::Reader {
                 persist_progress(s);
+                s.reading.cancel();
             }
             s.page = Page::Feed;
             s.shortcuts_open = false;
+            tx.focus_in("feed-search", "input", true);
             true
         }
         Command::Sync => {
@@ -5585,12 +4450,7 @@ pub(crate) fn apply_command(s: &mut AppState, command: Command) -> bool {
             true
         }
         Command::ToggleTheme => {
-            s.dark = !s.dark;
-            if !s.demo {
-                if let Ok(db) = Db::open(&s.home) {
-                    let _ = db.set_meta("dark", if s.dark { "1" } else { "0" });
-                }
-            }
+            toggle_theme(s, tx);
             true
         }
         Command::ToggleShortcuts => {
@@ -5602,46 +4462,14 @@ pub(crate) fn apply_command(s: &mut AppState, command: Command) -> bool {
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let text_focused = tx.text_focused();
-    let Some(command) = keys::command_for(&ev.key, ev.mods, text_focused, s.page == Page::Reader) else {
+    let Some(command) = navigation::command(s, ev, text_focused) else {
         return false;
     };
     if command == Command::Escape && text_focused {
         tx.blur();
         return true;
     }
-    if !apply_command(s, command) {
-        return command == Command::Escape;
-    }
-    match command {
-        Command::Next | Command::Prev => {
-            if s.page == Page::Reader {
-                let id = s.selected_id.clone();
-                if !id.is_empty() && id != s.open_id {
-                    open_article(s, &id, tx);
-                }
-            } else if !s.selected_id.is_empty() {
-                tx.scroll_into_view(format!("feed-{}", s.selected_id));
-            }
-        }
-        Command::Open => {
-            let id = s.open_id.clone();
-            if !id.is_empty() {
-                open_article(s, &id, tx);
-            }
-        }
-        Command::FocusSearch => {
-            tx.focus_in("feed-search", "input", true);
-        }
-        Command::ToggleTheme => {
-            tx.set_color_scheme(if s.dark {
-                ColorScheme::Dark
-            } else {
-                ColorScheme::Light
-            });
-        }
-        _ => {}
-    }
-    true
+    dispatch(s, command, tx) || command == Command::Escape
 }
 
 fn apply_windows_window_icon() {
@@ -5683,8 +4511,11 @@ pub fn run() {
             ("login", scene_login),
             ("feed", scene_feed),
             ("feed-dark", scene_feed_dark),
+            ("resume", scene_resume),
             ("reader", scene_reader),
             ("topic", scene_topic),
+            ("todo", todo::scene),
+            ("done", library::scene_done),
             ("offline", scene_offline),
             ("topics", scene_topics),
             ("settings", scene_settings),
@@ -5739,6 +4570,50 @@ pub fn run() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn application_uses_the_configured_server_and_open_confirmation() {
+        let mut state = AppState::blank();
+        state.server = "https://example.test/".into();
+        state.confirm_external = true;
+        let mut rt = Runtime::new(state, view, (980.0, 680.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.state.username.focused);
+        rt.click_by_role("button", "申请账号");
+        let (url, label) = rt.state.pending_external.as_ref().unwrap();
+        assert_eq!(url, "https://example.test/login#apply");
+        assert_eq!(label, "申请账号");
+    }
+
+    #[test]
+    fn reader_options_keep_four_tabs_visible_and_do_not_change_shell_theme() {
+        let mut state = AppState::blank();
+        scene_iter2_reader_full(&mut state);
+        state.docs.insert((state.open_id.clone(), "zh".into()), "译文".into());
+        assert_eq!(reader_tab_keys(&state).len(), 4);
+        let mut rt = Runtime::new(state, |s, _| reader_view(s), (910.0, 624.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.click_by_role("button", "阅读设置");
+        assert!(rt.state.reader_options_open);
+        rt.click_by_role("button", "深色");
+        assert!(reader_kit(&rt.state.reader_theme).dark);
+        assert!(!rt.state.dark);
+        rt.click_by_role("button", "目录");
+        assert!(rt.state.toc_open && !rt.state.reader_options_open);
+        assert!(rt.find("reader-scroll").is_some());
+    }
+
+    #[test]
+    fn reader_conversion_tracks_refreshed_body_and_preserves_markdown() {
+        let state = AppState::blank();
+        let source = "<p><strong>原文</strong></p>";
+        let converted = reader_markdown(&state, source);
+        assert!(converted.contains("**原文**"));
+        assert_eq!(reader_markdown(&state, source), converted);
+        let updated = reader_markdown(&state, "<p>修订版</p>");
+        assert!(updated.contains("修订版") && !updated.contains("原文"));
+        assert_eq!(reader_markdown(&state, "## 标题"), "## 标题");
+    }
 
     #[test]
     fn external_prompt_opens_confirms_and_cancels() {
@@ -5817,7 +4692,7 @@ mod tests {
         }
         state.selected_id = state.items[0].id.clone();
         let start = std::time::Instant::now();
-        let entries = feed_entries(&state);
+        let entries = feed_entries(&state, &visible_ids(&state));
         let built = start.elapsed();
         let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(false, 1.0));
         rt.frame(0.0);

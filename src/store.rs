@@ -138,6 +138,16 @@ CREATE TABLE IF NOT EXISTS images (
 );
 "#;
 
+// On the wire "zh" is a legacy alias for a summary. In the local
+// documents table it holds the translation explicitly requested by the user.
+fn stored_tab(tab: &str) -> String {
+    if tab == "zh" {
+        tab.to_owned()
+    } else {
+        crate::model::canon_tab(tab)
+    }
+}
+
 impl Db {
     pub fn open(home: &Path) -> Result<Self, StoreError> {
         std::fs::create_dir_all(home).map_err(|e| StoreError(e.to_string()))?;
@@ -250,26 +260,38 @@ impl Db {
     }
 
     pub fn load_documents_for(&self, item_id: &str) -> Result<HashMap<(String, String), String>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT item_id, tab, body FROM documents WHERE item_id=?1")?;
-        let rows = stmt.query_map([item_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-        })?;
+        let mut stmt = self.conn.prepare(
+            "SELECT item_id, tab, body FROM documents WHERE item_id=?1 AND tab != '检索' ORDER BY fetched_at",
+        )?;
+        let rows = stmt
+            .query_map([item_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
         let mut out = HashMap::new();
         for row in rows {
             let (id, tab, body) = row?;
-            out.insert((id, crate::model::canon_tab(&tab)), body);
+            out.insert((id, stored_tab(&tab)), body);
         }
         Ok(out)
     }
 
     pub fn has_image(&self, key: &str) -> Result<bool, StoreError> {
-        let exists: Option<i64> = self
-            .conn
-            .query_row("SELECT bytes FROM images WHERE key=?1", [key], |r| r.get(0))
-            .optional()?;
-        Ok(exists.is_some() && self.image_path(key).exists())
+        let bytes: Option<u64> =
+            self.conn.query_row("SELECT bytes FROM images WHERE key=?1", [key], |r| r.get(0)).optional()?;
+        Ok(bytes.is_some_and(|size| size > 0 && self.image_path(key).metadata().is_ok_and(|file| file.len() == size)))
+    }
+
+    // Same order and media precedence as load_feed_cards + Item::media_path,
+    // without materializing the whole feed just to get a few cover URLs.
+    pub fn poster_paths(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT coalesce(
+                CASE WHEN json_valid(raw_json) THEN nullif(json_extract(raw_json, '$.thumb'), '') END,
+                nullif(poster, ''), image)
+             FROM items ORDER BY date DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit], |r| r.get::<_, String>(0))?;
+        let mut paths = rows.collect::<Result<Vec<_>, _>>()?;
+        paths.retain(|path| !path.is_empty());
+        Ok(paths)
     }
 
     pub fn upsert_feed_incremental(&self, feed: &ParsedFeed) -> Result<FeedDelta, StoreError> {
@@ -472,6 +494,31 @@ impl Db {
         Ok(())
     }
 
+    pub fn article_url(&self, id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self.conn.query_row("SELECT url FROM items WHERE id=?1", [id], |r| r.get(0)).optional()?)
+    }
+
+    /// Only IDs are needed to schedule work. Never decode the entire library here.
+    pub fn reading_queue(&self, prefer: &[String], limit: usize) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.id FROM items i LEFT JOIN read_state r ON i.id=r.id
+             ORDER BY coalesce(r.read,0), i.date DESC, i.id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = Vec::new();
+        for id in prefer.iter().cloned().map(Ok).chain(rows) {
+            let id = id?;
+            if !id.is_empty() && seen.insert(id.clone()) {
+                ids.push(id);
+                if limit > 0 && ids.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn load_feed_cards(&self) -> Result<Vec<Item>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, date, title, author, source, category, takeaway, url, wiki_url, image, image_kind, image_source, poster, kind, scope, access, restricted, themes, tags, topic_ids, raw_json
@@ -480,7 +527,7 @@ impl Db {
         let rows = stmt.query_map([], |r| {
             let raw: String = r.get(20)?;
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(item) = crate::model::parse_item(&v) {
+                if let Some(item) = crate::model::parse_stored_item(&v, Some(&raw)) {
                     return Ok(item);
                 }
             }
@@ -520,50 +567,7 @@ impl Db {
     }
 
     pub fn load_items(&self) -> Result<Vec<Item>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, date, title, author, source, category, takeaway, url, wiki_url, image, image_kind, image_source, poster, kind, scope, access, restricted, themes, tags, topic_ids, raw_json
-             FROM items ORDER BY date DESC, id DESC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let raw: String = r.get(20)?;
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(item) = crate::model::parse_item(&v) {
-                    return Ok(item);
-                }
-            }
-            let themes: String = r.get(17)?;
-            let tags: String = r.get(18)?;
-            let topic_ids: String = r.get(19)?;
-            Ok(Item {
-                id: r.get(0)?,
-                date: r.get(1)?,
-                title: r.get(2)?,
-                author: r.get(3)?,
-                source: r.get(4)?,
-                category: r.get(5)?,
-                takeaway: r.get(6)?,
-                url: r.get(7)?,
-                wiki_url: r.get(8)?,
-                image: r.get(9)?,
-                image_kind: r.get(10)?,
-                image_source: r.get(11)?,
-                poster: r.get(12)?,
-                kind: r.get(13)?,
-                scope: r.get(14)?,
-                access: r.get(15)?,
-                restricted: r.get::<_, i64>(16)? != 0,
-                themes: serde_json::from_str(&themes).unwrap_or_default(),
-                tags: serde_json::from_str(&tags).unwrap_or_default(),
-                topic_ids: serde_json::from_str(&topic_ids).unwrap_or_default(),
-                raw,
-                ..Item::default()
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.load_feed_cards()
     }
 
     pub fn load_topics(&self) -> Result<Vec<Topic>, StoreError> {
@@ -620,74 +624,87 @@ impl Db {
             }
             return Ok(out);
         }
-        let terms: Vec<String> = q.split_whitespace().map(|s| s.to_string()).collect();
-        let items = self.load_items()?;
-        let docs = self.load_documents()?;
-        let topics = self.load_topics()?;
+        let terms: Vec<&str> = q.split_whitespace().collect();
+        let fold_body = q.chars().any(char::is_lowercase);
+        // search_text is the lowercased Item::search_blob from both feed write paths.
+        // Resolve current topic titles as they can change without an item update.
+        let mut items = self.conn.prepare(
+            "SELECT i.id, i.search_text, i.source,
+                    (SELECT group_concat(t.title, ' ')
+                     FROM json_each(i.topic_ids) AS topic JOIN topics t ON t.id = topic.value)
+             FROM items i ORDER BY i.date DESC, i.id DESC",
+        )?;
+        let mut documents = self.conn.prepare("SELECT body FROM documents WHERE item_id=?1")?;
         let mut ids = Vec::new();
-        for item in items {
-            let mut blob = item.search_blob_with_label(&crate::labels::source_label(&item.source));
+        let mut missing = Vec::with_capacity(terms.len());
+        let mut rows = items.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let mut blob: String = row.get(1)?;
+            let source: String = row.get(2)?;
             blob.push(' ');
-            blob.push_str(&item.source.to_lowercase());
-            for topic in &topics {
-                if item.topic_ids.iter().any(|t| t == &topic.id) {
-                    blob.push(' ');
-                    blob.push_str(&topic.title.to_lowercase());
+            blob.push_str(&crate::labels::source_label(&source).to_lowercase());
+            if let Some(titles) = row.get::<_, Option<String>>(3)? {
+                blob.push(' ');
+                blob.push_str(&titles.to_lowercase());
+            }
+            missing.clear();
+            missing.extend(terms.iter().copied().filter(|term| !blob.contains(*term)));
+            // Terms may occur on different tabs. Stream only this item's bodies
+            // and stop as soon as all terms have matched.
+            if !missing.is_empty() {
+                let mut docs = documents.query([&id])?;
+                while let Some(doc) = docs.next()? {
+                    let body = doc.get_ref(0)?.as_str().map_err(|e| StoreError(e.to_string()))?;
+                    let lower = fold_body.then(|| body.to_lowercase());
+                    let text = lower.as_deref().unwrap_or(body);
+                    missing.retain(|term| !text.contains(*term));
+                    if missing.is_empty() {
+                        break;
+                    }
                 }
             }
-            for ((id, _), body) in &docs {
-                if id == &item.id {
-                    blob.push(' ');
-                    blob.push_str(&body.to_lowercase());
-                }
-            }
-            if terms.iter().all(|term| blob.contains(term)) {
-                ids.push(item.id);
+            if missing.is_empty() {
+                ids.push(id);
             }
         }
-        if ids.is_empty() {
-            return Ok(ids);
-        }
-        let mut stmt = self.conn.prepare("SELECT id, date FROM items")?;
-        let order = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        let mut rank = HashMap::new();
-        for row in order {
-            let (id, date) = row?;
-            rank.insert(id, date);
-        }
-        ids.retain(|id| rank.contains_key(id));
-        ids.sort_by(|a, b| {
-            rank.get(b)
-                .unwrap_or(&String::new())
-                .cmp(rank.get(a).unwrap_or(&String::new()))
-                .then(b.cmp(a))
-        });
         Ok(ids)
     }
 
     pub fn put_documents(&self, rows: &[(String, String, String)]) -> Result<usize, StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
-        let mut wrote = 0;
-        for (item_id, tab, body) in rows {
-            let prev: Option<String> = tx
-                .query_row(
-                    "SELECT body FROM documents WHERE item_id=?1 AND tab=?2",
-                    params![item_id, tab],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if prev.as_deref() == Some(body.as_str()) {
-                continue;
-            }
-            tx.execute(
+        let delta = self.put_documents_delta(rows)?;
+        Ok(delta.added + delta.updated)
+    }
+
+    pub fn put_documents_delta(&self, rows: &[(String, String, String)]) -> Result<FeedDelta, StoreError> {
+        let mut delta = FeedDelta::default();
+        if rows.is_empty() {
+            return Ok(delta);
+        }
+        // Serialize comparison and updates with any foreground article writes.
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut compare = tx.prepare("SELECT body=?3 FROM documents WHERE item_id=?1 AND tab=?2")?;
+            let mut upsert = tx.prepare(
                 "INSERT INTO documents(item_id, tab, body, fetched_at) VALUES(?1,?2,?3,?4)
                  ON CONFLICT(item_id, tab) DO UPDATE SET body=excluded.body, fetched_at=excluded.fetched_at",
-                params![item_id, tab, body, now_ms()],
             )?;
-            wrote += 1;
+            let fetched_at = now_ms();
+            for (item_id, tab, body) in rows {
+                let same: Option<bool> = compare.query_row(params![item_id, tab, body], |r| r.get(0)).optional()?;
+                match same {
+                    Some(true) => {
+                        delta.skipped += 1;
+                        continue;
+                    }
+                    Some(false) => delta.updated += 1,
+                    None => delta.added += 1,
+                }
+                upsert.execute(params![item_id, tab, body, fetched_at])?;
+            }
         }
         tx.commit()?;
-        Ok(wrote)
+        Ok(delta)
     }
 
     pub fn put_document(&self, item_id: &str, tab: &str, body: &str) -> Result<(), StoreError> {
@@ -716,12 +733,14 @@ impl Db {
     }
 
     pub fn load_documents(&self) -> Result<HashMap<(String, String), String>, StoreError> {
-        let mut stmt = self.conn.prepare("SELECT item_id, tab, body FROM documents")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        let mut stmt =
+            self.conn.prepare("SELECT item_id, tab, body FROM documents WHERE tab != '检索' ORDER BY fetched_at")?;
+        let rows =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
         let mut out = HashMap::new();
         for row in rows {
             let (id, tab, body) = row?;
-            let tab = crate::model::canon_tab(&tab);
+            let tab = stored_tab(&tab);
             out.insert((id, tab), body);
         }
         Ok(out)
@@ -774,7 +793,8 @@ impl Db {
         for (id, rec) in map {
             tx.execute(
                 "INSERT INTO read_state(id, read, at, how, dirty) VALUES(?1,?2,?3,?4,?5)
-                 ON CONFLICT(id) DO UPDATE SET read=excluded.read, at=excluded.at, how=excluded.how, dirty=excluded.dirty",
+                 ON CONFLICT(id) DO UPDATE SET read=excluded.read, at=excluded.at, how=excluded.how, dirty=excluded.dirty
+                 WHERE excluded.at >= read_state.at",
                 params![id, rec.read as i64, rec.at, rec.how, rec.dirty as i64],
             )?;
         }
@@ -783,12 +803,13 @@ impl Db {
     }
 
     pub fn play_ids(&self) -> Result<Vec<String>, StoreError> {
-        Ok(self
-            .load_items()?
-            .into_iter()
-            .map(|it| it.play_id)
-            .filter(|id| !id.is_empty())
-            .collect())
+        let mut stmt = self.conn.prepare(
+            "SELECT json_extract(raw_json,'$.play.id') FROM items
+             WHERE json_valid(raw_json) AND json_type(raw_json,'$.play.id')='text'
+             AND json_extract(raw_json,'$.play.id') != '' ORDER BY date DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn set_progress(&self, id: &str, t: i64, d: i64) -> Result<(), StoreError> {
@@ -840,12 +861,16 @@ impl Db {
     }
 
     pub fn put_image_index(&self, key: &str, img: &crate::reader::ImgRef) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT INTO image_index(k, shard, offset, length, width, height, mime)
+        self.conn
+            .prepare_cached(
+                "INSERT INTO image_index(k, shard, offset, length, width, height, mime)
              VALUES(?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(k) DO UPDATE SET shard=excluded.shard, offset=excluded.offset, length=excluded.length,
-               width=excluded.width, height=excluded.height, mime=excluded.mime",
-            params![
+               width=excluded.width, height=excluded.height, mime=excluded.mime
+             WHERE (shard,offset,length,width,height,mime) IS NOT
+                   (excluded.shard,excluded.offset,excluded.length,excluded.width,excluded.height,excluded.mime)",
+            )?
+            .execute(params![
                 key,
                 img.shard,
                 img.offset as i64,
@@ -853,8 +878,16 @@ impl Db {
                 img.width as f64,
                 img.height as f64,
                 img.mime
-            ],
-        )?;
+            ])?;
+        Ok(())
+    }
+
+    pub fn put_image_indexes(&self, images: &HashMap<String, crate::reader::ImgRef>) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (key, image) in images {
+            self.put_image_index(key, image)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -899,33 +932,47 @@ impl Db {
         Ok(out)
     }
 
+    pub(crate) fn ack_progress(&self, id: &str, seqs: &[i64], rec: &ProgressRec) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        for seq in seqs {
+            tx.execute("DELETE FROM outbox WHERE seq=?1", [seq])?;
+        }
+        self.apply_progress_server(id, rec)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn apply_progress_server(&self, id: &str, rec: &ProgressRec) -> Result<(), StoreError> {
+        // A newer local seek may have been queued during the network request.
+        // Only the caller that posted an outbox row may acknowledge its sequence.
         self.conn.execute(
-            "INSERT INTO progress(id, t, d, updated_at, dirty) VALUES(?1,?2,?3,?4,0)
-             ON CONFLICT(id) DO UPDATE SET t=excluded.t, d=excluded.d, updated_at=excluded.updated_at, dirty=0",
+            "INSERT INTO progress(id, t, d, updated_at, dirty)
+             SELECT ?1,?2,?3,?4,0 WHERE NOT EXISTS (
+               SELECT 1 FROM outbox WHERE kind='progress' AND entity=?1
+             )
+             ON CONFLICT(id) DO UPDATE SET t=excluded.t, d=excluded.d, updated_at=excluded.updated_at, dirty=0
+             WHERE progress.dirty=1 OR progress.updated_at<=excluded.updated_at",
             params![id, rec.t, rec.d, rec.updated_at],
         )?;
-        self.conn.execute("DELETE FROM outbox WHERE kind='progress' AND entity=?1", [id])?;
         Ok(())
     }
 
     pub fn enqueue_todo(&self, op: &TodoOp) -> Result<(), StoreError> {
         let entity = match op {
             TodoOp::Add { item } | TodoOp::Import { item } => item.id.clone(),
-            TodoOp::Status { id, .. } | TodoOp::Remove { id } | TodoOp::Restore { id } | TodoOp::Exported { id } => id.clone(),
+            TodoOp::Status { id, .. } | TodoOp::Remove { id } | TodoOp::Restore { id } | TodoOp::Exported { id } => {
+                id.clone()
+            }
         };
         if !valid_read_id(&entity) {
             return Err(StoreError("bad id".into()));
         }
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
         let mut items = self.todo_map()?;
         let err = apply_todo_op(&mut items, op, now_ms());
         if let Some(err) = err {
             return Err(StoreError(err));
         }
-        if let Some(item) = items.get_mut(&entity) {
-            item.dirty = true;
-        }
-        let tx = self.conn.unchecked_transaction()?;
         if let Some(item) = items.get(&entity) {
             tx.execute(
                 "INSERT INTO todos(id, title, category, date, url, note, kind, feed_id, source, status, deleted, added_at, updated_at, dirty)
@@ -983,7 +1030,14 @@ impl Db {
     }
 
     pub fn replace_todos(&self, items: &[TodoItem]) -> Result<(), StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
+        // The user may have edited a task while the server snapshot was in flight.
+        // Check under the same write lock as the replace, including after a flush.
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let pending: bool =
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE kind='todo')", [], |row| row.get(0))?;
+        if pending {
+            return Ok(());
+        }
         tx.execute("DELETE FROM todos", [])?;
         for item in items {
             tx.execute(
@@ -997,6 +1051,10 @@ impl Db {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn has_pending(&self) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM outbox)", [], |row| row.get(0))?)
     }
 
     pub fn outbox(&self) -> Result<Vec<OutboxRow>, StoreError> {
@@ -1056,23 +1114,11 @@ impl Db {
     }
 
     pub fn touch_image(&self, key: &str) -> Result<Option<PathBuf>, StoreError> {
-        let exists: Option<i64> = self
-            .conn
-            .query_row("SELECT bytes FROM images WHERE key=?1", [key], |r| r.get(0))
-            .optional()?;
-        if exists.is_none() {
+        if !self.has_image(key)? {
             return Ok(None);
         }
-        self.conn.execute(
-            "UPDATE images SET last_access=?1 WHERE key=?2",
-            params![now_ms(), key],
-        )?;
-        let path = self.image_path(key);
-        if path.exists() {
-            Ok(Some(path))
-        } else {
-            Ok(None)
-        }
+        self.conn.execute("UPDATE images SET last_access=?1 WHERE key=?2", params![now_ms(), key])?;
+        Ok(Some(self.image_path(key)))
     }
 
     pub fn image_usage(&self) -> Result<u64, StoreError> {
@@ -1188,6 +1234,43 @@ mod tests {
     }
 
     #[test]
+    fn stale_snapshot_cannot_overwrite_a_concurrent_local_mark() {
+        let home = tmp();
+        let db = Db::open(&home).unwrap();
+        let id = "abcd1234";
+        db.set_read(id, true, 510, "manual").unwrap();
+        let apply = |at| {
+            db.replace_read(&HashMap::from([(
+                id.into(),
+                ReadRec { read: false, at, how: "manual".into(), dirty: false },
+            )]))
+            .unwrap()
+        };
+        apply(500);
+        assert!(db.load_read().unwrap()[id].read);
+        apply(510);
+        assert!(!db.load_read().unwrap()[id].read);
+        drop(db);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn reading_keeps_translations_separate_and_skips_the_search_index() {
+        let home = tmp();
+        let db = Db::open(&home).unwrap();
+        for (tab, text) in [("中文摘要", "概要"), ("zh", "译文"), ("检索", "索引")] {
+            db.put_document("example", tab, text).unwrap();
+        }
+        for docs in [db.load_documents().unwrap(), db.load_documents_for("example").unwrap()] {
+            assert_eq!(docs.len(), 2);
+            assert_eq!(docs[&("example".into(), "sum".into())], "概要");
+            assert_eq!(docs[&("example".into(), "zh".into())], "译文");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
     fn schema_roundtrip_and_chinese_search() {
         let home = tmp();
         let db = Db::open(&home).unwrap();
@@ -1198,7 +1281,7 @@ mod tests {
         assert_eq!(again.user_version().unwrap(), 5);
         let items = again.load_items().unwrap();
         assert_eq!(items.len(), 3);
-        assert_eq!(items.iter().find(|i| i.id == "a8b2f6f851").unwrap().restricted, true);
+        assert!(items.iter().find(|i| i.id == "a8b2f6f851").unwrap().restricted);
         let hits = again.search_ids("国际象棋").unwrap();
         assert_eq!(hits, vec!["ab32ee925d".to_string()]);
         let hits = again.search_ids("铅").unwrap();
@@ -1215,6 +1298,46 @@ mod tests {
             let dir_mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
             assert_eq!(dir_mode, 0o700);
         }
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn search_combines_metadata_topics_and_tabs_in_feed_order() {
+        let home = tmp();
+        let db = Db::open(&home).unwrap();
+        let mut feed = parse_feed(
+            r#"{
+                "topics": {"t1": {"title": "第一专题"}, "t2": {"title": "Café 新闻"}},
+                "items": [
+                    {"id":"cccc3333","date":"2026-01-01","title":"报道","source":"wechat"},
+                    {"id":"aaaa1111","date":"2026-01-02","title":"报道","source":"wechat"},
+                    {"id":"bbbb2222","date":"2026-01-02","title":"报道","source":"wechat",
+                     "topics":["t1","t2"],"author":"Alex","category":"技术",
+                     "takeaway":"见闻","themes":["ai"],"tags":["阅读"]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        db.upsert_feed_incremental(&feed).unwrap();
+        db.put_document("bbbb2222", "sum", "简述 100%").unwrap();
+        db.put_document("bbbb2222", "full", "RÉSUMÉ 全文").unwrap();
+        db.put_document("aaaa1111", "检索", "简述").unwrap();
+        db.put_document("cccc3333", "web", "全文").unwrap();
+
+        let order = ["bbbb2222", "aaaa1111", "cccc3333"];
+        assert_eq!(db.search_ids("  ").unwrap(), order);
+        assert_eq!(db.search_ids("公众号 WeChat 报道").unwrap(), order);
+        assert_eq!(db.search_ids("简述 全文").unwrap(), ["bbbb2222"]);
+        assert_eq!(db.search_ids("简述 %").unwrap(), ["bbbb2222"]);
+        let query = "公众号 Café 第一专题 技术 alex 见闻 ai 阅读 简述 résumé";
+        assert_eq!(db.search_ids(query).unwrap(), ["bbbb2222"]);
+
+        // Topic titles refresh independently from the cached article metadata.
+        feed.topics.iter_mut().find(|t| t.id == "t2").unwrap().title = "新专题".into();
+        db.upsert_feed_incremental(&feed).unwrap();
+        assert!(db.search_ids(query).unwrap().is_empty());
+        assert_eq!(db.search_ids("新专题 全文").unwrap(), ["bbbb2222"]);
+        drop(db);
         let _ = std::fs::remove_dir_all(home);
     }
 

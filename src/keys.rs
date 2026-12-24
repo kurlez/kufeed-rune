@@ -6,6 +6,11 @@ use rune::{Key, Mods};
 pub enum Command {
     Next,
     Prev,
+    ColumnLeft,
+    ColumnRight,
+    PageScroll(i32),
+    ArticleStart,
+    ArticleEnd,
     Open,
     OpenOriginal,
     Back,
@@ -54,6 +59,10 @@ pub fn command_for(key: &Key, mods: Mods, text_focused: bool, in_reader: bool) -
         return None;
     }
     match key {
+        Key::PageDown if in_reader => Some(Command::PageScroll(1)),
+        Key::PageUp if in_reader => Some(Command::PageScroll(-1)),
+        Key::Home if in_reader => Some(Command::ArticleStart),
+        Key::End if in_reader => Some(Command::ArticleEnd),
         Key::Down => Some(Command::Next),
         Key::Up => Some(Command::Prev),
         Key::Right => Some(if in_reader { Command::TabNext } else { Command::Open }),
@@ -67,6 +76,14 @@ pub fn command_for(key: &Key, mods: Mods, text_focused: bool, in_reader: bool) -
 }
 
 fn text_command(text: &str, shift: bool, in_reader: bool) -> Option<Command> {
+    if in_reader {
+        match text {
+            " " => return Some(Command::PageScroll(if shift { -1 } else { 1 })),
+            "G" => return Some(Command::ArticleEnd),
+            "g" => return Some(if shift { Command::ArticleEnd } else { Command::ArticleStart }),
+            _ => {}
+        }
+    }
     if text == "?" || (shift && text == "/") {
         return Some(Command::ToggleShortcuts);
     }
@@ -103,30 +120,46 @@ fn text_command(text: &str, shift: bool, in_reader: bool) -> Option<Command> {
 
 pub const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
-        "阅读",
+        "推荐与列表",
         &[
-            ("J / ↓", "列表下一项；阅读页下一篇"),
-            ("K / ↑", "列表上一项；阅读页上一篇"),
-            ("L / →", "列表打开所选；阅读页下一栏（摘要 → 全文 → 原网页）"),
-            ("H / ←", "阅读页上一栏；已在第一栏或子页面时返回"),
-            ("Enter / O", "打开文章"),
-            ("Shift+O / V", "打开原文 ↗，确认后跳到外站"),
-            ("Esc / Backspace", "返回列表或关闭浮层"),
+            ("J / ↓", "同栏向下，专题内逐篇移动"),
+            ("K / ↑", "同栏向上，专题内逐篇移动"),
+            ("← / →", "推荐页切换到同行的左栏或右栏"),
+            ("Enter / O / L", "打开选中项"),
+        ],
+    ),
+    (
+        "阅读页",
+        &[
+            ("J / ↓ / ]", "下一篇"),
+            ("K / ↑ / [", "上一篇"),
+            ("L / →", "下一个阅读版本"),
+            ("H / ← / Backspace", "上一个版本，在首个版本时返回"),
+            ("Tab", "循环切换阅读版本"),
+            ("空格 / Shift+空格", "向下或向上翻一页"),
+            ("g / G", "跳到文章开头或结尾"),
+            ("Esc", "返回原列表"),
+        ],
+    ),
+    (
+        "常用操作",
+        &[
+            ("Shift+O / V", "在浏览器打开原文"),
             ("M", "标为已读或未读"),
-            ("B / S", "加入或取消书签"),
+            ("B / S", "收藏或取消收藏"),
             ("C", "复制链接"),
-            ("[ / ] / Tab", "切换中文摘要与原文·译文"),
+            ("Esc", "关闭浮层或清空搜索"),
         ],
     ),
     (
         "视图",
         &[
             ("1", "推荐"),
-            ("2", "主题"),
+            ("2", "专题"),
             ("3", "待办"),
             ("4", "设置"),
-            ("/ 或 ⌘K", "聚焦搜索"),
-            ("R 或 ⌘R", "立即同步"),
+            ("/ 或 Ctrl/⌘ + K", "聚焦搜索"),
+            ("R 或 Ctrl/⌘ + R", "立即同步"),
             ("D", "切换浅色与深色"),
             ("?", "打开或关闭快捷键一览"),
         ],
