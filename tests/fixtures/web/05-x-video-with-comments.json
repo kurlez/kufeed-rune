@@ -1,0 +1,77 @@
+{
+ "description": "X 视频条目，play.src/subs + web 阅读版 + 评论精选",
+ "feed_item (from /kz/items.json or /api/feed?f=items)": {
+  "id": "d38636c239",
+  "date": "2026-11-23",
+  "title": "Higgsfield 精选：《ORIGINS 第 1 集：ZARA》AI 动作短片",
+  "author": "@higgsfield_ai",
+  "source": "video",
+  "category": "视频",
+  "takeaway": "原题：The next Higgsfield Selected is ORIGINS EP. 01: ZARA by @joeysnoisygroup。时长 7:29，@higgsfield_ai 发布于 2026-11-23，已配 69 条中文字幕。",
+  "url": "https://x.com/higgsfield_ai/status/2124926392924012996",
+  "poster": "posters/d38636c239.webp",
+  "playlist": "https://wenfeng-video-playlist.vercel.app/",
+  "type": "video",
+  "playUrl": "https://wenfeng-video-playlist.vercel.app/#v=x2124926392924012996",
+  "duration": "7:29",
+  "watch": "待看",
+  "play": {
+   "id": "x2124926392924012996",
+   "src": "https://video.twimg.com/amplify_video/2124922584638566400/vid/avc1/1280x720/ScOBt6Jt6XAe45NV.mp4?tag=29",
+   "img": "https://pbs.twimg.com/amplify_video_thumb/2124922584638566400/img/-4cC3ngSVrXucQ16.jpg",
+   "subs": "https://wenfeng-video-playlist.vercel.app/subs/x2124926392924012996.json"
+  },
+  "comments": {
+   "gist": "大家称赞公开全部提示词和素材，是难得的 AI 影视教学。",
+   "fetchedAt": "2026-11-28T23:50:30Z",
+   "kind": "x",
+   "picks": [
+    {
+     "url": "https://x.com/dpstories_ai/status/2125243677022797935",
+     "author": "@dpstories_ai",
+     "name": "DeepStories",
+     "text": "Sharing every prompt and asset from a full episode is the best masterclass an AI filmmaker can get. More studios should open up their process like this.",
+     "zh": "公开整集的每条提示词和素材，是 AI 电影人能得到的最好大师课。更多工作室应该这样公开流程。",
+     "lang": "en",
+     "likes": 2,
+     "kind": "reply",
+     "at": "2026-11-24T15:02:32.000Z"
+    }
+   ]
+  },
+  "read": [
+   "web"
+  ],
+  "rt": 1
+ },
+ "pub_entry (from read/pub.json or /api/fulltext?f=pub -> items[id])": {
+  "g": 2,
+  "rt": 1,
+  "tabs": [
+   "web"
+  ]
+ },
+ "gated_entry (decrypted read/g<N>.bin [id], = /api/fulltext?id=<id> for members)": {
+  "web": {
+   "chars": 256,
+   "html": "<p>The next Higgsfield Selected is ORIGINS EP. 01: ZARA by @joeysnoisygroup</p>\n<p>A 7-minute action film about an AI K-pop idol searching for her origins.</p>\n<p>The entire project is open source. All prompts and assets are public.</p>\n<p>Here's the full workflow:</p>\n<p><img data-k=\"e3d0e3da2348\" alt=\"视频封面\" class=\"rimg\"></p>\n<p><em>（含视频，请在原帖观看）</em></p>\n",
+   "meta": {
+    "byline": "Higgsfield AI 🧩 (@higgsfield_ai)",
+    "published": "Mon Nov 23 18:01:45 +0000 2026",
+    "site": "X"
+   },
+   "mins": 0.19826086956521738,
+   "props": {}
+  }
+ },
+ "image_index_subset (pub.imgs[k] = [packShard, offset, length, width, height, mime])": {
+  "e3d0e3da2348": [
+   2,
+   3725060,
+   23194,
+   1100,
+   619,
+   "w"
+  ]
+ }
+}

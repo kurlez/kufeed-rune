@@ -1,0 +1,53 @@
+[package]
+name = "daily-feed"
+version = "0.1.0"
+edition = "2021"
+description = "每日推荐桌面客户端：原生 Windows / macOS 阅读器，带离线缓存。"
+license = "MIT"
+publish = false
+
+[lib]
+name = "daily_feed"
+path = "src/lib.rs"
+
+[[bin]]
+name = "daily-feed"
+path = "src/main.rs"
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls", "gzip"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "019d4aa72325bfc851d5cbc142224cc021435f3e" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "019d4aa72325bfc851d5cbc142224cc021435f3e", default-features = false, features = ["syntax", "markdown", "math"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+aes-gcm = "0.10"
+sha2 = "0.10"
+scraper = "0.22"
+base64 = "0.22"
+
+[build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.dev-win]
+inherits = "release"
+opt-level = 2
+lto = false
+debug = 0
+codegen-units = 16

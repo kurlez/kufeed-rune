@@ -1,0 +1,22 @@
+{
+ "description": "公众号条目，没有阅读版，网页版给出 mp / 微信读书跳转",
+ "feed_item (from /kz/items.json or /api/feed?f=items)": {
+  "weread": "https://weread.qq.com/book-detail?type=1&v=64642d9224d505f5758535f33313938393636353038247",
+  "mp": "https://mp.weixin.qq.com/s?__biz=MzE5ODk2NjUwOA==&mid=2247499041&idx=1&sn=3f5968dcef3ef448b3f4def14006397a",
+  "wereadBid": "MP_WXS_3198966508",
+  "id": "15cfc80aac",
+  "date": "2026-11-29",
+  "title": "猫笔刀：261129 忐忑",
+  "author": "猫哥（猫笔刀）",
+  "source": "wechat",
+  "category": "公众号",
+  "takeaway": "猫哥翻看北京二手房报价：三环小户型从峰值约430万跌到250万左右，他估计全市二手房较高点回撤近40%，房价跌得比租金多，租售比反而上升。他认为周五大涨主要是超跌后的技术修复而非一句政策表态，计划继续持有、跌回5800点就按计划加仓，并劝读者不要临场高抛低吸。文末还谈了金银比与茅台中期派息。",
+  "url": "https://moomoocat.net/posts/261129/",
+  "poster": "posters/15cfc80aac.webp",
+  "type": "article",
+  "added": "2026-11-29T11:25"
+ },
+ "pub_entry (from read/pub.json or /api/fulltext?f=pub -> items[id])": null,
+ "gated_entry (decrypted read/g<N>.bin [id], = /api/fulltext?id=<id> for members)": null,
+ "image_index_subset (pub.imgs[k] = [packShard, offset, length, width, height, mime])": {}
+}
