@@ -828,22 +828,64 @@ fn precache_shards(client: &mut Client, db: &Db, ids: &[String]) -> Result<(), S
     Ok(())
 }
 
-pub fn fetch_article(client: &mut Client, db: &Db, id: &str, image_max: u64) -> Result<(), String> {
+fn doc_present(db: &Db, id: &str, tab: &str) -> bool {
+    db.document(id, tab).ok().flatten().is_some_and(|body| !body.trim().is_empty())
+}
+
+fn reader_role(client: &mut Client, db: &Db) -> String {
     let role = db.meta("role").ok().flatten().unwrap_or_default();
-    let have_body = ["sum", "full", "web"]
-        .iter()
-        .any(|tab| db.document(id, tab).ok().flatten().is_some());
-    if have_body {
+    if !role.is_empty() {
+        return role;
+    }
+    if let Ok(Some(account)) = me(client) {
+        let _ = db.set_meta("role", &account.role);
+        return account.role;
+    }
+    role
+}
+
+pub fn refresh_reader_catalog(client: &mut Client, db: &Db) -> Result<(), String> {
+    for endpoint in ["/read/pub.json", "/api/fulltext?f=pub"] {
+        let _ = db.clear_sync_meta(endpoint);
+    }
+    let _ = db.set_meta("reader_key", "");
+    let role = reader_role(client, db);
+    pull_pub(client, db, &role)?;
+    if is_admin(&role) {
+        let _ = reader_key(client, db)?;
+    }
+    Ok(())
+}
+
+pub fn fetch_article(client: &mut Client, db: &Db, id: &str, image_max: u64) -> Result<(), String> {
+    fetch_article_inner(client, db, id, image_max, false)
+}
+
+pub fn refresh_article(client: &mut Client, db: &Db, id: &str, image_max: u64) -> Result<(), String> {
+    fetch_article_inner(client, db, id, image_max, true)
+}
+
+fn fetch_article_inner(client: &mut Client, db: &Db, id: &str, image_max: u64, force: bool) -> Result<(), String> {
+    let role = reader_role(client, db);
+    let pub_index = pull_pub(client, db, &role).ok();
+    let shard = pub_index.as_ref().and_then(|index| index.items.get(id)).and_then(|item| item.g);
+    let needs_gated = shard.is_some() && (force || !doc_present(db, id, "full") || !doc_present(db, id, "web"));
+    let have_any = ["sum", "full", "web"].iter().any(|tab| doc_present(db, id, tab));
+    if have_any && !needs_gated && !force {
         let mut bodies = Vec::new();
         for tab in ["sum", "full", "web"] {
             if let Ok(Some(body)) = db.document(id, tab) {
                 bodies.push(body);
             }
         }
-        cache_images_parallel(client, db, id, &bodies, image_max, None, &role);
+        cache_images_parallel(client, db, id, &bodies, image_max, pub_index.as_ref(), &role);
         return Ok(());
     }
-    let pub_index = pull_pub(client, db, &role).ok();
+    if force {
+        if let Some(shard) = shard {
+            let _ = std::fs::remove_file(reader_cache_dir(db).join(format!("g{shard}.json")));
+        }
+    }
     if let Some(index) = &pub_index {
         if let Some(item) = index.items.get(id) {
             if let Some(sum) = &item.sum {
@@ -885,6 +927,20 @@ pub fn fetch_article(client: &mut Client, db: &Db, id: &str, image_max: u64) -> 
                         let tabs = parse_tabs(&resp.body).unwrap_or_default();
                         store_tabs(db, id, &tabs)?;
                     }
+                }
+            }
+        }
+    }
+
+    // No prebuilt reader body: extract the article page when a normal URL exists.
+    let missing = ["sum", "full", "web"]
+        .iter()
+        .all(|tab| !doc_present(db, id, tab));
+    if missing {
+        if let Ok(items) = db.load_items() {
+            if let Some(item) = items.iter().find(|it| it.id == id) {
+                if item.url.starts_with("http://") || item.url.starts_with("https://") {
+                    let _ = fetch_external_article(client, db, id, &item.url, image_max);
                 }
             }
         }
@@ -1141,11 +1197,19 @@ pub fn precache_reading_order(
     let _ = precache_shards(client, db, &ids);
     for id in &ids {
         on_progress(done, total, id);
-        let had = ["sum", "full", "web"]
-            .iter()
-            .any(|tab| db.document(id, tab).ok().flatten().is_some());
-        if had {
+        let had_gated = doc_present(db, id, "full") || doc_present(db, id, "web");
+        let had_sum = doc_present(db, id, "sum");
+        if had_gated {
             done += 1;
+            continue;
+        }
+        if had_sum {
+            // Summary alone is not a finished reader version when a gated shard exists.
+            if fetch_article(client, db, id, image_max).is_ok()
+                && (doc_present(db, id, "full") || doc_present(db, id, "web") || doc_present(db, id, "sum"))
+            {
+                done += 1;
+            }
             continue;
         }
         if fetch_article(client, db, id, image_max).is_ok() {
@@ -1524,6 +1588,36 @@ mod tests {
         fetch_article(&mut client, &db, "e8facf02c1", 10_000_000).unwrap();
         let docs = db.load_documents().unwrap();
         assert!(docs[&("e8facf02c1".into(), "sum".into())].contains("摘要段落"));
+        assert!(docs[&("e8facf02c1".into(), "full".into())].contains("完整段落"));
+        assert!(docs[&("e8facf02c1".into(), "web".into())].contains("原网页段落"));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn cached_summary_still_decrypts_full_and_web() {
+        let key = "admin-reader-key";
+        let gated = r#"{"e8facf02c1":{"full":{"html":"<h2>原文译文</h2><p>完整段落</p>","chars":8,"mins":1,"props":{}},"web":{"html":"<p>原网页段落</p>","chars":5,"mins":1,"props":{}}}}"#;
+        let packed = crate::reader::encrypt_shard(gated.as_bytes(), key, [3u8; 12]).unwrap();
+        let pub_json = r#"{"v":1,"imgs":{},"items":{"e8facf02c1":{"tabs":["sum","full","web"],"g":1,"rt":27,"sum":{"html":"<h2>核心观点</h2><p>摘要段落</p>","chars":8,"mins":1,"props":{}}}}}"#;
+        let server = spawn(move |req| {
+            if req.path.starts_with("/api/auth?op=readerkey") {
+                return HttpResp::json(200, &format!(r#"{{"key":"{key}"}}"#));
+            }
+            if req.path.starts_with("/read/pub.json") {
+                return HttpResp::json(200, pub_json);
+            }
+            if req.path.starts_with("/read/g1.bin") {
+                return HttpResp::bytes(200, "application/octet-stream", packed.clone());
+            }
+            HttpResp::json(404, r#"{"error":"not found"}"#)
+        });
+        let home = tmp();
+        let db = Db::open(&home).unwrap();
+        db.set_meta("role", "admin").unwrap();
+        db.put_document("e8facf02c1", "sum", "<h2>核心观点</h2><p>摘要段落</p>").unwrap();
+        let mut client = Client::new(server.url.clone(), CookieJar::default()).unwrap();
+        fetch_article(&mut client, &db, "e8facf02c1", 10_000_000).unwrap();
+        let docs = db.load_documents().unwrap();
         assert!(docs[&("e8facf02c1".into(), "full".into())].contains("完整段落"));
         assert!(docs[&("e8facf02c1".into(), "web".into())].contains("原网页段落"));
         let _ = std::fs::remove_dir_all(home);

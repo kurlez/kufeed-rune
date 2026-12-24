@@ -14,6 +14,8 @@ pub enum Command {
     TabSummary,
     TabOriginal,
     TabToggle,
+    TabPrev,
+    TabNext,
     View(u8),
     FocusSearch,
     Sync,
@@ -54,6 +56,8 @@ pub fn command_for(key: &Key, mods: Mods, text_focused: bool, in_reader: bool) -
     match key {
         Key::Down => Some(Command::Next),
         Key::Up => Some(Command::Prev),
+        Key::Right => Some(if in_reader { Command::TabNext } else { Command::Open }),
+        Key::Left => Some(Command::Back),
         Key::Enter => Some(Command::Open),
         Key::Backspace => Some(Command::Back),
         Key::Tab if in_reader && !mods.shift => Some(Command::TabToggle),
@@ -75,6 +79,9 @@ fn text_command(text: &str, shift: bool, in_reader: bool) -> Option<Command> {
     match text {
         "j" | "J" => Some(Command::Next),
         "k" | "K" => Some(Command::Prev),
+        "l" | "L" if in_reader => Some(Command::TabNext),
+        "l" | "L" => Some(Command::Open),
+        "h" | "H" => Some(Command::Back),
         "o" => Some(Command::Open),
         "v" | "V" => Some(Command::OpenOriginal),
         "m" | "M" => Some(Command::ToggleRead),
@@ -98,8 +105,10 @@ pub const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "阅读",
         &[
-            ("J / ↓", "下一篇"),
-            ("K / ↑", "上一篇"),
+            ("J / ↓", "列表下一项；阅读页下一篇"),
+            ("K / ↑", "列表上一项；阅读页上一篇"),
+            ("L / →", "列表打开所选；阅读页下一栏（摘要 → 全文 → 原网页）"),
+            ("H / ←", "阅读页上一栏；已在第一栏或子页面时返回"),
             ("Enter / O", "打开文章"),
             ("Shift+O / V", "打开原文 ↗，确认后跳到外站"),
             ("Esc / Backspace", "返回列表或关闭浮层"),
@@ -136,6 +145,13 @@ mod tests {
     fn single_keys_map_when_no_field_is_focused() {
         let none = Mods::NONE;
         assert_eq!(command_for(&text("j"), none, false, false), Some(Command::Next));
+        assert_eq!(command_for(&text("l"), none, false, false), Some(Command::Open));
+        assert_eq!(command_for(&text("h"), none, false, false), Some(Command::Back));
+        assert_eq!(command_for(&text("l"), none, false, true), Some(Command::TabNext));
+        assert_eq!(command_for(&text("h"), none, false, true), Some(Command::Back));
+        assert_eq!(command_for(&Key::Right, none, false, false), Some(Command::Open));
+        assert_eq!(command_for(&Key::Right, none, false, true), Some(Command::TabNext));
+        assert_eq!(command_for(&Key::Left, none, false, true), Some(Command::Back));
         assert_eq!(command_for(&Key::Down, none, false, false), Some(Command::Next));
         assert_eq!(command_for(&text("k"), none, false, false), Some(Command::Prev));
         assert_eq!(command_for(&Key::Enter, none, false, false), Some(Command::Open));
@@ -163,6 +179,9 @@ mod tests {
     fn text_focus_blocks_single_keys_but_not_escape_or_command_chords() {
         let none = Mods::NONE;
         assert_eq!(command_for(&text("j"), none, true, false), None);
+        assert_eq!(command_for(&text("h"), none, true, true), None);
+        assert_eq!(command_for(&text("l"), none, true, false), None);
+        assert_eq!(command_for(&text("k"), none, true, true), None);
         assert_eq!(command_for(&text("m"), none, true, true), None);
         assert_eq!(command_for(&text("/"), none, true, false), None);
         assert_eq!(command_for(&text("?"), none, true, false), None);

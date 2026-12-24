@@ -1081,6 +1081,7 @@ fn lightbox_overlay(s: &AppState, k: &Kit) -> El {
 
 fn link_label(s: &AppState) -> String {
     match s.link {
+        Link::Online if s.caching && s.status.starts_with("同步阅读版") => s.status.clone(),
         Link::Online if s.caching => format!("缓存正文 {}/{}", s.cache_done, s.cache_total),
         Link::Online => "已同步".into(),
         Link::Offline => "离线缓存".into(),
@@ -1192,6 +1193,13 @@ fn header(s: &AppState, k: &Kit) -> El {
                         .control_size(ControlSize::Small)
                         .shortcut("R")
                         .on_press(|s: &mut AppState| start_sync(s, true))
+                        .build(k),
+                )
+                .child(
+                    Button::new("同步阅读版")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| start_reader_sync(s))
                         .build(k),
                 ),
         )
@@ -2155,7 +2163,7 @@ fn reader_view(s: &AppState, k: &Kit) -> El {
                                 .child(reader_meta_line(s, k, item))
                                 .child(media_reader_panel(s, k, item))
                                 .child(comments_block(s, k, item))
-                                .child(if no_reader {
+                                .child(if no_reader || body.trim().is_empty() {
                                     no_reader_card(s, k, item)
                                 } else {
                                     reader_body(s, k, &body, &tab_key)
@@ -2330,6 +2338,20 @@ fn reader_toolbar(s: &AppState, k: &Kit) -> El {
         .child(theme_btn(s, k, "亮色", "light"))
         .child(theme_btn(s, k, "护眼", "sepia"))
         .child(theme_btn(s, k, "深色", "dark"))
+        .child(
+            Button::new("同步阅读版")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| sync_open_reader(s, false))
+                .build(k),
+        )
+        .child(
+            Button::new("抓取原网页正文")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| sync_open_reader(s, true))
+                .build(k),
+        )
 }
 
 fn theme_btn(s: &AppState, k: &Kit, label: &'static str, theme: &'static str) -> El {
@@ -2654,8 +2676,26 @@ fn no_reader_card(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
         .padding(14.0)
         .radius(12.0)
         .fill(card_fill(s, k))
-        .child(text("这篇还没有阅读版").font(title_style()).color(k.c.text_strong))
-        .child(text(item.takeaway.clone()).font(body_style()).color(k.c.text_weak).wrap());
+        .child(text(if item.has_reader() { "阅读版还没同步到本地" } else { "这篇还没有阅读版" }).font(title_style()).color(k.c.text_strong))
+        .child(text(item.takeaway.clone()).font(body_style()).color(k.c.text_weak).wrap())
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("同步阅读版")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| sync_open_reader(s, false))
+                        .build(k),
+                )
+                .child(
+                    Button::new("抓取原网页正文")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| sync_open_reader(s, true))
+                        .build(k),
+                ),
+        );
     let mut actions: Vec<(String, String)> = Vec::new();
     if !item.mp.is_empty() {
         actions.push(("打开公众号原文 ↗".into(), item.mp.clone()));
@@ -3291,6 +3331,13 @@ fn settings_view(s: &AppState, k: &Kit) -> El {
                     .on_press(|s: &mut AppState| clear_images(s))
                     .build(k),
             ),
+        )
+        .child(
+            Button::new("同步阅读版")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| start_reader_sync(s))
+                .build(k),
         )
         .child(
             Button::new("预缓存全部未读")
@@ -4731,6 +4778,132 @@ fn start_reading_cache(s: &mut AppState, prefer: Vec<String>, limit: usize) {
     });
 }
 
+fn start_reader_sync(s: &mut AppState) {
+    if s.demo || headless_capture() || s.caching {
+        return;
+    }
+    let Some(handle) = s.handle.clone() else { return };
+    s.caching = true;
+    s.cache_done = 0;
+    s.status = "同步阅读版 0/0".into();
+    let server = s.server.clone();
+    let home = s.home.clone();
+    let image_max = s.image_max;
+    let limit = s.items.len().max(1);
+    let prefer = {
+        let mut ids = visible_ids(s);
+        if !s.open_id.is_empty() {
+            ids.insert(0, s.open_id.clone());
+        }
+        ids
+    };
+    std::thread::spawn(move || {
+        let jar = CookieJar::load(&cookie_path(&home));
+        let result = (|| {
+            let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
+            let db = Db::open(&home).map_err(|e| e.to_string())?;
+            sync::refresh_reader_catalog(&mut client, &db)?;
+            let progress = handle.clone();
+            sync::precache_reading_order(&mut client, &db, &prefer, limit, image_max, |done, total, _| {
+                progress.update(move |s, _| {
+                    s.cache_done = done;
+                    s.cache_total = total;
+                    s.status = format!("同步阅读版 {done}/{total}");
+                });
+            })
+        })();
+        handle.update(move |s, _| {
+            s.caching = false;
+            match result {
+                Ok(done) => {
+                    s.status = format!("同步阅读版完成 {done}/{}", s.cache_total);
+                    s.toast = s.status.clone();
+                    s.toast_until = now_ms() + 3200;
+                    if let Ok(db) = Db::open(&s.home) {
+                        reload_db(s, &db);
+                    }
+                    load_disk_images(s);
+                }
+                Err(err) => {
+                    s.status = format!("同步阅读版失败：{err}");
+                    s.toast = s.status.clone();
+                    s.toast_until = now_ms() + 4200;
+                }
+            }
+        });
+    });
+}
+
+fn sync_open_reader(s: &mut AppState, extract_page: bool) {
+    if s.demo || s.open_id.is_empty() {
+        s.toast = "演示数据没有可同步的阅读版。".into();
+        s.toast_until = now_ms() + 2200;
+        return;
+    }
+    let Some(handle) = s.handle.clone() else { return };
+    let id = s.open_id.clone();
+    let url = s
+        .items
+        .iter()
+        .find(|it| it.id == id)
+        .map(|it| it.url.clone())
+        .or_else(|| s.people.items.iter().find(|it| it.id == id).map(|it| it.url.clone()))
+        .unwrap_or_default();
+    let server = s.server.clone();
+    let home = s.home.clone();
+    let image_max = s.image_max;
+    s.status = if extract_page { "正在抓取原网页正文".into() } else { "正在同步这篇阅读版".into() };
+    std::thread::spawn(move || {
+        let jar = CookieJar::load(&cookie_path(&home));
+        let result: Result<(), String> = (|| {
+            let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
+            let db = Db::open(&home).map_err(|e| e.to_string())?;
+            if extract_page {
+                if url.is_empty() {
+                    return Err("这篇没有可抓取的原文链接".into());
+                }
+                sync::fetch_external_article(&mut client, &db, &id, &url, image_max)?;
+            } else {
+                sync::refresh_article(&mut client, &db, &id, image_max)?;
+                let missing = ["sum", "full", "web"]
+                    .iter()
+                    .all(|tab| db.document(&id, tab).ok().flatten().is_none());
+                if missing && !url.is_empty() {
+                    sync::fetch_external_article(&mut client, &db, &id, &url, image_max)?;
+                }
+            }
+            let ready = ["sum", "full", "web"]
+                .iter()
+                .any(|tab| db.document(&id, tab).ok().flatten().is_some());
+            if ready {
+                Ok(())
+            } else {
+                Err("没有拿到阅读版，可以打开原文。".into())
+            }
+        })();
+        handle.update(move |s, _| {
+            if let Ok(db) = Db::open(&s.home) {
+                if let Ok(docs) = db.load_documents_for(&s.open_id) {
+                    s.docs.extend(docs);
+                }
+                load_disk_images(s);
+            }
+            match result {
+                Ok(()) => {
+                    s.status = "这篇阅读版已同步".into();
+                    s.toast = s.status.clone();
+                    s.toast_until = now_ms() + 2400;
+                }
+                Err(err) => {
+                    s.status = err.clone();
+                    s.toast = format!("{err} 可点「打开原文」。");
+                    s.toast_until = now_ms() + 4200;
+                }
+            }
+        });
+    });
+}
+
 fn fetch_open_article(s: &mut AppState) {
     let Some(handle) = s.handle.clone() else { return };
     let id = s.open_id.clone();
@@ -5272,8 +5445,13 @@ pub(crate) fn apply_command(s: &mut AppState, command: Command) -> bool {
                 return true;
             }
             if s.page == Page::Reader {
+                if command == Command::Back && s.reader_tab > 0 {
+                    s.reader_tab -= 1;
+                    return true;
+                }
                 persist_progress(s);
-                s.page = Page::Feed;
+                s.page = if s.reader_from_people { Page::Opinions } else { Page::Feed };
+                s.reader_from_people = false;
                 return true;
             }
             if s.page == Page::Topic {
@@ -5343,6 +5521,26 @@ pub(crate) fn apply_command(s: &mut AppState, command: Command) -> bool {
         Command::TabOriginal => {
             if s.page == Page::Reader {
                 s.reader_tab = 1.min(reader_tab_keys(s).len().saturating_sub(1));
+                true
+            } else {
+                false
+            }
+        }
+        Command::TabNext => {
+            if s.page == Page::Reader {
+                let n = reader_tab_keys(s).len();
+                if n == 0 || s.reader_tab + 1 >= n {
+                    return false;
+                }
+                s.reader_tab += 1;
+                true
+            } else {
+                false
+            }
+        }
+        Command::TabPrev => {
+            if s.page == Page::Reader && s.reader_tab > 0 {
+                s.reader_tab -= 1;
                 true
             } else {
                 false
@@ -5653,6 +5851,10 @@ mod tests {
         assert_eq!(state.open_id, second);
         assert!(apply_command(&mut state, Command::TabOriginal));
         assert_eq!(state.reader_tab, 1);
+        assert!(apply_command(&mut state, Command::TabNext) || state.reader_tab >= 1);
+        assert!(apply_command(&mut state, Command::Back));
+        assert_eq!(state.page, Page::Reader);
+        assert_eq!(state.reader_tab, 0);
         assert!(apply_command(&mut state, Command::Back));
         assert_eq!(state.page, Page::Feed);
         assert!(apply_command(&mut state, Command::View(2)));

@@ -231,6 +231,12 @@ impl Db {
             .optional()?)
     }
 
+    pub fn clear_sync_meta(&self, endpoint: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM sync_meta WHERE endpoint=?1", [endpoint])?;
+        Ok(())
+    }
+
     pub fn set_sync_meta(&self, endpoint: &str, meta: &SyncMeta) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT INTO sync_meta(endpoint, etag, last_modified, body_hash, updated_at)
@@ -468,10 +474,16 @@ impl Db {
 
     pub fn load_feed_cards(&self) -> Result<Vec<Item>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, date, title, author, source, category, takeaway, url, wiki_url, image, image_kind, image_source, poster, kind, scope, access, restricted, themes, tags, topic_ids
+            "SELECT id, date, title, author, source, category, takeaway, url, wiki_url, image, image_kind, image_source, poster, kind, scope, access, restricted, themes, tags, topic_ids, raw_json
              FROM items ORDER BY date DESC, id DESC",
         )?;
         let rows = stmt.query_map([], |r| {
+            let raw: String = r.get(20)?;
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(item) = crate::model::parse_item(&v) {
+                    return Ok(item);
+                }
+            }
             let themes: String = r.get(17)?;
             let tags: String = r.get(18)?;
             let topic_ids: String = r.get(19)?;
@@ -496,7 +508,7 @@ impl Db {
                 themes: serde_json::from_str(&themes).unwrap_or_default(),
                 tags: serde_json::from_str(&tags).unwrap_or_default(),
                 topic_ids: serde_json::from_str(&topic_ids).unwrap_or_default(),
-                raw: String::new(),
+                raw,
                 ..Item::default()
             })
         })?;
