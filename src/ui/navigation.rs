@@ -2,7 +2,11 @@
 use super::*;
 
 pub(super) fn overlay_open(s: &AppState) -> bool {
-    s.composer_open || !s.approve_task.is_empty() || s.lightbox.is_some() || s.shortcuts_open
+    s.composer_open
+        || !s.approve_task.is_empty()
+        || s.lightbox.is_some()
+        || s.shortcuts_open
+        || s.pending_external.is_some()
 }
 
 pub(super) fn command(s: &AppState, ev: &KeyEvent, text_focused: bool) -> Option<Command> {
@@ -264,7 +268,7 @@ mod tests {
         }
         s.docs.insert(("1".into(), "sum".into()), "<p>正文</p>".repeat(200));
         open_article(&mut s, "1", &mut Tx::default());
-        open_item_composer(&mut s);
+        open_composer_for(&mut s, "1");
         let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
         rt.on_key = Some(on_key);
         for _ in 0..4 {
@@ -294,6 +298,57 @@ mod tests {
         assert_eq!(rt.state.search.text, "hjkl");
         assert!(rt.state.page == Page::Feed);
         assert_eq!(rt.state.selected_id, selected);
+    }
+
+    #[test]
+    fn opening_an_article_from_search_lets_reader_keys_scroll_at_once() {
+        let mut s = grid(3);
+        s.docs.insert(("1".into(), "sum".into()), "<p>这是用来验证滚动的测试段落。</p>".repeat(80));
+        let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+        rt.on_key = Some(on_key);
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        rt.update(|s, tx| assert!(dispatch(s, Command::FocusSearch, tx)));
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        letter(&mut rt, "a");
+        assert_eq!(rt.state.search.text, "a");
+        rt.update(|s, tx| open_article(s, "1", tx));
+        for _ in 0..8 {
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.page, Page::Reader);
+        letter(&mut rt, "j");
+        assert!(rt.state.scroll_y > 0.0, "j scrolls the article instead of typing into search");
+        assert_eq!(rt.state.search.text, "a");
+    }
+
+    #[test]
+    fn composer_opens_ready_to_type_and_reader_keys_stay_behind_it() {
+        let mut s = grid(3);
+        s.role = "admin".into();
+        s.docs.insert(("1".into(), "sum".into()), "<p>正文</p>".repeat(200));
+        open_article(&mut s, "1", &mut Tx::default());
+        let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+        rt.on_key = Some(on_key);
+        for _ in 0..6 {
+            rt.frame(0.016);
+        }
+        rt.update(|s, tx| open_item_composer(s, tx));
+        for _ in 0..6 {
+            rt.frame(0.016);
+        }
+        for text in ["d", "r", "a", "f", "t"] {
+            letter(&mut rt, text);
+        }
+        letter(&mut rt, "j");
+        letter(&mut rt, "l");
+        letter(&mut rt, "t");
+        assert!(rt.state.composer_open);
+        assert_eq!(rt.state.composer_angle.text, "draftjlt");
+        assert_eq!((rt.state.open_id.as_str(), rt.state.reader_tab, rt.state.scroll_y), ("1", 0, 0.0));
     }
 
     #[test]

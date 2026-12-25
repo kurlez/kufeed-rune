@@ -168,7 +168,7 @@ fn article_row(s: &AppState, entry: &Article, active: bool) -> El {
     if let Some(url) = url {
         if !url.is_empty() {
             let url = url.clone();
-            header = header.child(link("原文 ↗").key(format!("original-{id}")).on_press(
+            header = header.child(link("原文").key(format!("original-{id}")).on_press(
                 move |s: &mut AppState| {
                     request_open_external(s, &url, "观点原文");
                 },

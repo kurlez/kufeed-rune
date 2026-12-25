@@ -108,6 +108,10 @@ pub(super) fn resume_reader(s: &mut AppState, tx: &mut Tx) -> bool {
     }
     s.reader_parked = false;
     s.page = Page::Reader;
+    s.source_more = false;
+    s.takeaway_more = false;
+    s.note_more = false;
+    s.comments_open = false;
     let keys = reader_tab_keys(s);
     s.reader_tab = s.parked_tab.min(keys.len().saturating_sub(1));
     let db = (!s.demo).then(|| Db::open(&s.home).ok()).flatten();
@@ -117,10 +121,9 @@ pub(super) fn resume_reader(s: &mut AppState, tx: &mut Tx) -> bool {
 }
 
 pub(super) fn back_from_reader(s: &mut AppState, tx: &mut Tx) {
-    persist_progress(s);
-    s.reading.cancel();
+    // Esc and 返回 leave the list in front, and keep this article and version ready for U.
+    park_reader(s);
     s.reader_loading = false;
-    s.reader_parked = false;
     s.page = s.reading.origin;
     if s.page == Page::Feed {
         tx.scroll_to_instant("feed-scroll", 0.0, s.posters.scroll_y);
@@ -284,14 +287,29 @@ pub(super) fn switch_reader_tab(s: &mut AppState, next: usize, tx: &mut Tx) -> b
     s.reader_tab = next;
     s.lang_translation_y = None;
     s.lang_original_y = None;
+    // Each version opens on its own first screen. An expanded source table or
+    // note from the previous tab would otherwise fill this one.
+    s.source_more = false;
+    s.takeaway_more = false;
+    s.note_more = false;
+    s.comments_open = false;
+    // A clicked version tab keeps focus, and Space then stays on the tab
+    // instead of paging the article.
+    tx.blur();
     let db = (!s.demo).then(|| Db::open(&s.home).ok()).flatten();
     restore_position(s, tx, db.as_ref());
-    // A version opened for the first time continues at the same share of the
-    // article, so switching between the summary, the translation and the page
-    // does not throw the reader back to the top.
-    if s.restore_y.is_none() {
-        if let Some(ratio) = ratio.filter(|r| *r > 0.0) {
+    // Switching versions follows the place the reader is in now. A saved offset
+    // from an earlier visit would jump away from that place, often back to the top.
+    if let Some(ratio) = ratio {
+        s.restore_y = None;
+        if ratio > 0.0 {
+            s.scroll_y = 0.0;
+            s.restore_span = 0.0;
             s.restore_ratio = Some(ratio);
+        } else {
+            s.scroll_y = 0.0;
+            s.restore_ratio = None;
+            tx.scroll_to_instant("reader-scroll", 0.0, 0.0);
         }
     }
     true
@@ -346,6 +364,9 @@ pub(super) fn open_article(s: &mut AppState, id: &str, tx: &mut Tx) {
     s.reader_opened_at = now_ms();
     s.comments_open = false;
     s.toc_open = false;
+    s.source_more = false;
+    s.takeaway_more = false;
+    s.note_more = false;
     s.reader_options_open = false;
     let neighbors = s.reading.neighbors(id);
     let db = (!s.demo).then(|| Db::open(&s.home).ok()).flatten();
@@ -374,6 +395,8 @@ pub(super) fn open_article(s: &mut AppState, id: &str, tx: &mut Tx) {
             s.reader_tab = tab;
         }
     }
+    // Search stays on screen, but the article should take the keys at once.
+    tx.blur();
     restore_position(s, tx, db.as_ref());
     if s.demo {
         return;
@@ -646,11 +669,15 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.reader_tab, 1);
         assert!((rt.state.scroll_y - 720.0).abs() < 1.0);
+        let ratio = rt.state.scroll_y / rt.state.scroll_d;
         rt.update(|s, tx| {
             assert!(switch_reader_tab(s, 0, tx));
         });
         settle(&mut rt);
-        assert!((rt.state.scroll_y - 360.0).abs() < 1.0);
+        // The summary was left at 360 earlier. Switching back follows the place
+        // in the full text, so a later visit does not jump to that old offset.
+        assert!(rt.state.scroll_d > 1.0);
+        assert!((rt.state.scroll_y / rt.state.scroll_d - ratio).abs() < 0.08);
         drop(rt);
         drop(db);
         let _ = std::fs::remove_dir_all(home);
@@ -700,6 +727,7 @@ mod tests {
         let (shown, mut s) = screen(s);
         assert!(shown.contains("完整译文") && !shown.contains("还没同步到本地"));
         assert!(shown.contains("「中文摘要」暂时没有取到"), "the gap is still reported");
+        assert!(shown.contains("重新获取"), "a missing version can be fetched again from the article");
 
         // The missing version arrives while the user is reading.
         s.scroll_y = 40.0;
@@ -708,6 +736,18 @@ mod tests {
         assert_eq!((active_tab(&s).as_str(), s.scroll_y), ("full", 40.0));
         let (shown, s) = screen(s);
         assert!(shown.contains("完整译文") && !shown.contains("暂时没有取到"));
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn a_failed_page_extract_offers_another_fetch_beside_the_note() {
+        let (mut s, db) = library("webfail", vec![article("a", &["sum", "web"])]);
+        db.put_document("a", "sum", "<p>先读摘要</p>").unwrap();
+        db.put_document("a", "webFail", "<p>没能提取出阅读模式（原网页太短）</p>").unwrap();
+        open_article(&mut s, "a", &mut Tx::default());
+        let (shown, s) = screen(s);
+        assert!(shown.contains("没能提取出阅读模式"), "{shown}");
+        assert!(shown.contains("重新抓取"), "the failed page can be fetched again from the article");
         let _ = std::fs::remove_dir_all(s.home);
     }
 
@@ -859,6 +899,22 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.reader_tab, 1);
         assert!((rt.state.scroll_y / rt.state.scroll_d - ratio).abs() < 0.12);
+        // Leave the full text near the top, then read further in the summary.
+        // Switching again must follow the summary, not restore the full text's old place.
+        rt.update(|_, tx| tx.scroll_to_instant("reader-scroll", 0.0, 40.0));
+        settle(&mut rt);
+        rt.update(|s, tx| assert!(switch_reader_tab(s, 0, tx)));
+        settle(&mut rt);
+        rt.update(|_, tx| tx.scroll_to_instant("reader-scroll", 0.0, 280.0));
+        settle(&mut rt);
+        let again = rt.state.scroll_y / rt.state.scroll_d;
+        assert!(again > 0.05);
+        rt.update(|s, tx| assert!(switch_reader_tab(s, 1, tx)));
+        settle(&mut rt);
+        assert!(
+            (rt.state.scroll_y / rt.state.scroll_d - again).abs() < 0.12,
+            "a version visited earlier still follows the current place"
+        );
         rt.update(|_, tx| tx.scroll_to_instant("reader-scroll", 0.0, 0.0));
         settle(&mut rt);
         rt.update(|s, tx| assert!(toggle_language(s, tx)));
@@ -871,6 +927,63 @@ mod tests {
         rt.update(|s, tx| assert!(toggle_language(s, tx)));
         settle(&mut rt);
         assert!(rt.state.scroll_y + 40.0 < at_original, "T returns to the translation");
+        let _ = std::fs::remove_dir_all(&rt.state.home);
+    }
+
+    #[test]
+    fn spoken_translation_and_english_transcript_headings_can_be_jumped() {
+        let (mut s, db) = library("spoken", vec![article("talk", &["full"])]);
+        let para = "<p>这一段用来把演讲稿撑长，好检查中英文切换。</p>".repeat(24);
+        db.put_document(
+            "talk",
+            "full",
+            &format!(
+                "<h2 id=\"zh\">二、演讲中文全文翻译</h2>{para}<h2 id=\"en\">三、英文文字稿（YouTube 自动字幕）</h2><p>The English transcript stays after the translation.</p>{para}"
+            ),
+        )
+        .unwrap();
+        s.role = "admin".into();
+        let (shown, _) = screen({
+            let mut opened = s;
+            open_article(&mut opened, "talk", &mut Tx::default());
+            opened
+        });
+        assert!(shown.contains("中文翻译") && shown.contains("英文") && shown.contains("T 对照"), "{shown}");
+
+        let (mut s, db) = library("spoken-jump", vec![article("talk", &["full"])]);
+        db.put_document(
+            "talk",
+            "full",
+            &format!(
+                "<h2 id=\"zh\">二、演讲中文全文翻译</h2>{para}<h2 id=\"en\">三、英文文字稿（YouTube 自动字幕）</h2><p>The English transcript stays after the translation.</p>{para}"
+            ),
+        )
+        .unwrap();
+        s.role = "admin".into();
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(false, 1.0));
+        let settle = |rt: &mut Runtime<AppState>| {
+            for _ in 0..12 {
+                rt.frame(0.016);
+            }
+        };
+        rt.update(|s, tx| open_article(s, "talk", tx));
+        settle(&mut rt);
+        rt.update(|s, tx| assert!(toggle_language(s, tx)));
+        settle(&mut rt);
+        let measured = rt.state.lang_original_y.expect("the English transcript heading is measured");
+        assert!((rt.state.scroll_y - measured).abs() < 3.0, "T lands on the English transcript");
+        let translation = rt.state.lang_translation_y.expect("the translation heading is measured");
+        let original = measured;
+        let mid = translation + (original - translation) * 0.5;
+        rt.update(|_, tx| tx.scroll_to_instant("reader-scroll", 0.0, mid));
+        settle(&mut rt);
+        let before = rt.state.scroll_y;
+        rt.update(|s, tx| assert!(toggle_language(s, tx)));
+        settle(&mut rt);
+        assert!(rt.state.scroll_y > original + 20.0, "T keeps the place inside the English transcript");
+        rt.update(|s, tx| assert!(toggle_language(s, tx)));
+        settle(&mut rt);
+        assert!((rt.state.scroll_y - before).abs() < 24.0, "T returns to the same share of the translation");
         let _ = std::fs::remove_dir_all(&rt.state.home);
     }
 
@@ -903,11 +1016,12 @@ mod tests {
             s.composer_angle = TextEdit::new("还没保存的角度");
             s.composer_open = false;
         });
+        assert_eq!(creator_mark(&rt.state, "keep"), Some("草稿"));
         rt.update(|s, tx| assert!(dispatch(s, Command::View(1), tx)));
         settle(&mut rt);
         assert!(rt.state.reader_parked);
         assert_eq!(rt.state.page, Page::Feed);
-        rt.update(|s, _| open_item_composer(s));
+        rt.update(|s, tx| open_item_composer(s, tx));
         assert_eq!(rt.state.composer_angle.text, "还没保存的角度");
         assert!(rt.state.composer_snaps[0].url.contains("example.test"));
         rt.update(|s, _| s.composer_open = false);
@@ -917,10 +1031,27 @@ mod tests {
         assert_eq!(rt.state.open_id, "keep");
         assert_eq!(rt.state.reader_tab, 1);
         assert!((rt.state.scroll_y - place).abs() < 2.0);
+        // Esc returns to the list and still leaves U able to restore this version and place.
+        rt.update(|s, tx| assert!(dispatch(s, Command::Escape, tx)));
+        settle(&mut rt);
+        assert_eq!(rt.state.page, Page::Feed);
+        assert!(rt.state.reader_parked);
+        assert_eq!(rt.state.parked_tab, 1);
+        rt.update(|s, tx| assert!(dispatch(s, Command::Resume, tx)));
+        settle(&mut rt);
+        assert_eq!(rt.state.page, Page::Reader);
+        assert_eq!(rt.state.reader_tab, 1);
+        assert!((rt.state.scroll_y - place).abs() < 2.0);
         rt.state.creator.ideas.push(crate::creator::Idea {
             item_ids: vec!["keep".into()],
             status: "pooled".into(),
             ..crate::creator::Idea::default()
+        });
+        assert_eq!(creator_mark(&rt.state, "keep"), Some("草稿"));
+        rt.update(|s, _| {
+            s.composer_draft_for.clear();
+            s.composer_angle = TextEdit::default();
+            s.composer_label = TextEdit::default();
         });
         assert_eq!(creator_mark(&rt.state, "keep"), Some("已有思路"));
         rt.update(|s, _| open_composer_for(s, "keep"));
@@ -930,8 +1061,252 @@ mod tests {
     }
 
     #[test]
+    fn the_first_screen_keeps_source_notes_comments_and_a_long_takeaway_quiet() {
+        let (mut s, db) = library("quiet", vec![article("quiet", &["sum"])]);
+        s.items[0].takeaway = "这是一段很长的核心要点，打开文章时只该露出前面两行。后面关于部署落差、百分之一人群，以及世界分成两半的句子，要等读者点开之后才出现，避免首屏被摘要占满。".into();
+        s.items[0].comments = Some(crate::model::FeaturedComments {
+            gist: "评论区里这段摘要不该在首屏展开。".into(),
+            picks: vec![crate::model::CommentPick {
+                author: "读者".into(),
+                name: String::new(),
+                text: "一条精选评论".into(),
+                zh: String::new(),
+                likes: 0,
+                kind: String::new(),
+                url: String::new(),
+            }],
+            ..crate::model::FeaturedComments::default()
+        });
+        db.put_document(
+            "quiet",
+            "sum",
+            "<h1>标题 quiet</h1><dl><div><dt>作者</dt><dd>Elad Gil</dd></div><div><dt>发布日期</dt><dd>2026-12-17</dd></div><div><dt>原文链接</dt><dd>x.com/eladgil/status/1</dd></div><div><dt>场合</dt><dd>不该先出现的来源行</dd></div></dl><p>正文从这里开始，首屏应该看得到。</p>",
+        )
+        .unwrap();
+        open_article(&mut s, "quiet", &mut Tx::default());
+        let (shown, mut s) = screen(s);
+        assert!(shown.contains("正文从这里开始"), "{shown}");
+        assert!(shown.contains("展开来源"), "{shown}");
+        assert!(shown.contains("展开要点"), "{shown}");
+        assert!(shown.contains("评论精选 · 1"), "{shown}");
+        assert!(!shown.contains("不该先出现的来源行"), "{shown}");
+        assert!(!shown.contains("评论区里这段摘要不该在首屏展开"), "{shown}");
+        assert!(!shown.contains("一条精选评论"), "{shown}");
+        s.source_more = true;
+        s.takeaway_more = true;
+        s.comments_open = true;
+        let (shown, s) = screen(s);
+        assert!(shown.contains("不该先出现的来源行"), "{shown}");
+        assert!(shown.contains("评论区里这段摘要不该在首屏展开"), "{shown}");
+        assert!(shown.contains("收起来源"), "{shown}");
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn full_text_opens_on_the_article_when_a_summary_already_holds_the_takeaway() {
+        let (mut s, db) = library("fullquiet", vec![article("fullquiet", &["sum", "full"])]);
+        s.items[0].takeaway = "这是一段很长的核心要点，摘要页可以折叠显示。全文页应该直接进入正文，不再把这段要点铺在标题下面。".into();
+        db.put_document("fullquiet", "sum", "<h2>核心观点</h2><p>摘要正文从这里开始。</p>").unwrap();
+        db.put_document("fullquiet", "full", "<p>全文从这里开始，首屏应该看得到。</p>").unwrap();
+        open_article(&mut s, "fullquiet", &mut Tx::default());
+        assert!(switch_reader_tab(&mut s, 1, &mut Tx::default()));
+        let (shown, s) = screen(s);
+        assert!(shown.contains("全文从这里开始"), "{shown}");
+        assert!(!shown.contains("展开要点"), "{shown}");
+        assert!(!shown.contains("这是一段很长的核心要点"), "{shown}");
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn a_summary_that_already_opens_with_its_own_abstract_does_not_repeat_the_takeaway() {
+        let (mut s, db) = library("sumquiet", vec![article("sumquiet", &["sum"])]);
+        s.items[0].title = "Long Live Anna's Archive".into();
+        s.items[0].takeaway = "声援被关停的影子图书馆，并批评反盗版封杀。".into();
+        db.put_document(
+            "sumquiet",
+            "sum",
+            "<h1>Long Live Anna's Archive：声援被关停的影子图书馆</h1><dl><div><dt>作者</dt><dd>illo</dd></div><div><dt>来源</dt><dd>murugappan.com</dd></div><div><dt>原文</dt><dd>example.test/anna</dd></div></dl><h2>中文摘要</h2><p>摘要正文从这里开始，首屏应该看得到。</p>",
+        )
+        .unwrap();
+        open_article(&mut s, "sumquiet", &mut Tx::default());
+        let (shown, s) = screen(s);
+        assert!(shown.contains("摘要正文从这里开始"), "{shown}");
+        assert!(!shown.contains("核心要点"), "{shown}");
+        assert!(!shown.contains("声援被关停的影子图书馆，并批评反盗版封杀。"), "{shown}");
+        assert!(!shown.contains("Long Live Anna's Archive：声援被关停的影子图书馆"), "{shown}");
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn a_long_editor_note_stays_folded_until_asked() {
+        let (mut s, db) = library("note", vec![article("note", &["sum"])]);
+        db.put_document(
+            "note",
+            "sum",
+            "<p>说明：小红书笔记说这是前天的演讲，实际演讲日期是十月七日，视频十一月才上线。中文全文翻译和英文字幕另存，市场数字未作核验，这些句子不该在首屏全部铺开。</p><h2>核心观点</h2><p>核心观点正文从这里开始。</p>",
+        )
+        .unwrap();
+        open_article(&mut s, "note", &mut Tx::default());
+        let (shown, mut s) = screen(s);
+        assert!(shown.contains("展开说明"), "{shown}");
+        assert!(shown.contains("核心观点正文从这里开始"), "{shown}");
+        s.note_more = true;
+        let (shown, s) = screen(s);
+        assert!(shown.contains("收起说明"), "{shown}");
+        assert!(shown.contains("这些句子不该在首屏全部铺开"), "{shown}");
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn a_restated_heading_does_not_keep_the_editor_note_open() {
+        let (mut s, db) = library("restate", vec![article("restate", &["full"])]);
+        s.items[0].title = "新智元：RSA加密危险了？计算机大佬爆料：O/A在密码学领域取得重大突破！".into();
+        db.put_document(
+            "restate",
+            "full",
+            "<h1>RSA加密危险了？计算机大佬爆料：O/A在密码学领域取得重大突破！</h1><p>说明：这是微信公众号新智元刊出的报道，原文为中文，全文可见，未见付费墙。正文按页面可见内容归档，译文抄录原句。文末关于 RSA 是否已被攻破、实验室未公开密码学成果等说法，已另作事实核验。这些句子不该在首屏全部铺开。</p><h2>正文</h2><p>全文正文从这里开始。</p>",
+        )
+        .unwrap();
+        open_article(&mut s, "restate", &mut Tx::default());
+        let (shown, mut s) = screen(s);
+        assert!(shown.contains("展开说明"), "{shown}");
+        assert!(shown.contains("全文正文从这里开始"), "{shown}");
+        assert!(!shown.contains("收起说明"), "{shown}");
+        s.note_more = true;
+        let (shown, s) = screen(s);
+        assert!(shown.contains("收起说明"), "{shown}");
+        assert!(shown.contains("这些句子不该在首屏全部铺开"), "{shown}");
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn a_verification_summary_does_not_repeat_the_takeaway_or_a_rewritten_title() {
+        let (mut s, db) = library("verify", vec![article("verify", &["sum"])]);
+        s.items[0].title = "新智元：RSA加密危险了？计算机大佬爆料：O/A在密码学领域取得重大突破！".into();
+        s.items[0].takeaway = "核验：部分属实、整体夸大。Aaronson 博客与 AI 数学进展是真的；但「RSA 已被攻破」不实。".into();
+        db.put_document(
+            "verify",
+            "sum",
+            "<h1>新智元：RSA 并未被确认攻破——Aaronson 博客与 AI 数学进展属实，但「RSA 已破」等说法夸大</h1><h2>核验结论（总评：部分属实，标题与关键结论夸大）</h2><p>摘要正文从这里开始，首屏应该看得到。</p>",
+        )
+        .unwrap();
+        open_article(&mut s, "verify", &mut Tx::default());
+        let (shown, s) = screen(s);
+        assert!(shown.contains("摘要正文从这里开始"), "{shown}");
+        assert!(!shown.contains("核心要点"), "{shown}");
+        assert!(!shown.contains("核验：部分属实、整体夸大"), "{shown}");
+        assert!(!shown.contains("RSA 并未被确认攻破"), "{shown}");
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn full_text_opens_past_extract_chrome_and_a_restated_note_title() {
+        let (mut s, db) = library("chrome", vec![article("chrome", &["full"])]);
+        s.items[0].title = "新智元：RSA加密危险了？计算机大佬爆料：O/A在密码学领域取得重大突破！".into();
+        db.put_document(
+            "chrome",
+            "full",
+            "<h1>RSA加密危险了？计算机大佬爆料：O/A在密码学领域取得重大突破！</h1><p>说明：这是公众号报道，全文可见，未见付费墙。正文按页面可见内容归档，这些句子不该在首屏全部铺开，读者点开之后才看到完整说明。</p><h2>正文</h2><p><img data-k=\"cover\" alt=\"封面\"></p><p>新智元报道</p><p>互联网加密要变天了？</p>",
+        )
+        .unwrap();
+        open_article(&mut s, "chrome", &mut Tx::default());
+        let (shown, s) = screen(s);
+        assert!(shown.contains("互联网加密要变天了？"), "{shown}");
+        assert!(!shown.contains("新智元报道"), "{shown}");
+        assert!(!shown.contains("封面"), "{shown}");
+        let _ = std::fs::remove_dir_all(s.home);
+
+        let (mut s, db) = library("note-title", vec![article("note-title", &["full"])]);
+        s.items[0].title = "Gary Vaynerchuk：社交媒体已死".into();
+        db.put_document(
+            "note-title",
+            "full",
+            "<p>说明：小红书笔记说这是前天的演讲，实际日期另有核对，这些句子不该在首屏全部铺开。</p><hr /><h2>一、小红书笔记正文（《社交媒体已死》，账号「硅谷大脑 成长计划」）</h2><p>社交媒体已死<br />全文正文从这里开始。</p>",
+        )
+        .unwrap();
+        open_article(&mut s, "note-title", &mut Tx::default());
+        let (shown, s) = screen(s);
+        assert!(shown.contains("全文正文从这里开始"), "{shown}");
+        assert!(shown.contains("一、小红书笔记正文"), "{shown}");
+        assert!(!shown.lines().any(|line| line.trim() == "社交媒体已死"), "{shown}");
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn a_listed_editor_note_stays_folded_on_the_full_text() {
+        let (mut s, db) = library("notelist", vec![article("notelist", &["full"])]);
+        db.put_document(
+            "notelist",
+            "full",
+            "<p>说明：</p><ol><li>第一条说明写得很长，打开全文时不该把后面几条说明全部铺在首屏，读者点开之后才看到完整说明。</li><li>第二条说明也不该先出现在首屏。</li><li>第三条说明同样先收起来。</li></ol><h2>正文</h2><p>全文正文从这里开始。</p>",
+        )
+        .unwrap();
+        open_article(&mut s, "notelist", &mut Tx::default());
+        let (shown, mut s) = screen(s);
+        assert!(shown.contains("展开说明"), "{shown}");
+        assert!(shown.contains("全文正文从这里开始"), "{shown}");
+        assert!(!shown.contains("收起说明"), "{shown}");
+        s.note_more = true;
+        let (shown, s) = screen(s);
+        assert!(shown.contains("收起说明"), "{shown}");
+        assert!(shown.contains("第三条说明同样先收起来"), "{shown}");
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
     fn a_panicking_worker_reports_an_error_instead_of_stopping() {
         assert_eq!(guarded(|| Ok(1)), Ok(1));
         assert!(guarded::<()>(|| panic!("test")).is_err());
+    }
+
+    #[test]
+    fn a_bilingual_full_text_folds_a_long_translation_note() {
+        let (mut s, db) = library("elad-full-note", vec![article("elad", &["full"])]);
+        s.items[0].title = "Elad Gil：AI 2027 年将 10 倍加速（AI 10X acceleration in 2027）".into();
+        db.put_document(
+            "elad",
+            "full",
+            "<h1>Elad Gil：AI 2027 年将 10 倍加速（AI 10X acceleration in 2027）</h1><p>说明：全文逐段翻译。原文为公开全文，无付费墙。译文按原文段落顺序排列，保留原文的标题、列表和链接；原文 12 张配图没有图注，译文在每张图后附「图 N 文字翻译」，译出图中的文字。原文中的拼写和标点照录。</p><h2>中文译文</h2><p>译文正文从这里开始。</p><h2>原文</h2><p>Original text starts here.</p>",
+        )
+        .unwrap();
+        open_article(&mut s, "elad", &mut Tx::default());
+        let (shown, s) = screen(s);
+        assert!(shown.contains("展开说明"), "{shown}");
+        assert!(shown.contains("译文正文从这里开始"), "{shown}");
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn extract_pointers_and_a_missing_cover_stay_off_the_first_screen() {
+        let (mut s, db) = library("chrome-quiet", vec![article("anna", &["sum"])]);
+        s.items[0].title = "Long Live Anna's Archive".into();
+        db.put_document(
+            "anna",
+            "sum",
+            "<h1>Long Live Anna's Archive：声援被关停的影子图书馆</h1><h2>中文摘要</h2><p>摘要正文从这里开始，首屏应该看得到。</p><p><em>完整英文原文见「原网页」标签。</em></p>",
+        )
+        .unwrap();
+        open_article(&mut s, "anna", &mut Tx::default());
+        let (shown, s) = screen(s);
+        assert!(shown.contains("摘要正文从这里开始"), "{shown}");
+        assert!(!shown.contains("完整英文原文见"), "{shown}");
+        assert!(!shown.contains("原网页」标签"), "{shown}");
+        let _ = std::fs::remove_dir_all(s.home);
+
+        let (mut s, db) = library("video-quiet", vec![article("video", &["web"])]);
+        s.items[0].kind = "video".into();
+        s.items[0].url = "https://example.test/video".into();
+        db.put_document(
+            "video",
+            "web",
+            "<p>视频正文从这里开始。</p><p><img data-k=\"covermiss\" alt=\"视频封面\"></p><p><em>（含视频，请在原帖观看）</em></p>",
+        )
+        .unwrap();
+        open_article(&mut s, "video", &mut Tx::default());
+        let (shown, s) = screen(s);
+        assert!(shown.contains("视频正文从这里开始"), "{shown}");
+        assert!(!shown.contains("视频封面"), "{shown}");
+        assert!(!shown.contains("请在原帖观看"), "{shown}");
+        let _ = std::fs::remove_dir_all(s.home);
     }
 }

@@ -331,10 +331,7 @@ pub(super) fn shell(s: &AppState, k: &Kit) -> El {
                 && matches!(ev.key, Key::Tab)
                 && !ev.mods.shift
                 && !tx.text_focused()
-                && !s.composer_open
-                && s.pending_external.is_none()
-                && !s.shortcuts_open
-                && s.lightbox.is_none()
+                && !super::navigation::overlay_open(s)
             {
                 let n = reader_tab_keys(s).len().max(1);
                 return switch_reader_tab(s, (s.reader_tab + 1) % n, tx);
@@ -880,7 +877,7 @@ fn card(s: &AppState, k: &Kit, id: &str) -> El {
                     .build(k),
             )
             .child(
-                text("原文 ↗")
+                text("原文")
                     .font(meta_style())
                     .color(k.c.text_weak)
                     .py(5.0)

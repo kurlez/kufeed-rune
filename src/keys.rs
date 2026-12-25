@@ -33,6 +33,8 @@ pub enum Command {
     Language,
     /// Open the composer for the article being read.
     Compose,
+    /// Show or hide the headings of the open article.
+    ToggleToc,
     /// Return to the parked article.
     Resume,
     Escape,
@@ -122,6 +124,7 @@ fn text_command(text: &str, shift: bool, in_reader: bool) -> Option<Command> {
         "c" | "C" => Some(Command::CopyLink),
         "t" | "T" if in_reader => Some(Command::Language),
         "e" | "E" if in_reader => Some(Command::Compose),
+        "i" | "I" if in_reader => Some(Command::ToggleToc),
         "u" | "U" if !in_reader => Some(Command::Resume),
         "1" => Some(Command::View(1)),
         "2" => Some(Command::View(2)),
@@ -151,11 +154,12 @@ pub const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("J / K", "在本篇内向下或向上滚动"),
             ("Tab / →", "切换到下一个阅读版本"),
             ("← / Backspace", "上一个版本，在首个版本时返回"),
-            ("T", "在同一版本的中文译文与原文之间切换"),
-            ("E", "记下这篇的创作角度，不离开阅读"),
+            ("T", "在中文译文与原文的对应位置之间切换"),
+            ("E", "记下这篇的创作角度；已选中的文字会一并带入"),
             ("空格 / Shift+空格", "向下或向上翻一页"),
             ("g / G", "跳到文章开头或结尾"),
-            ("Esc", "返回原列表"),
+            ("I", "打开或收起本篇目录"),
+            ("Esc", "先收起目录，再返回原列表；U 可回到刚才的位置"),
         ],
     ),
     (
@@ -222,6 +226,8 @@ mod tests {
         assert_eq!(command_for(&text("c"), none, false, true), Some(Command::CopyLink));
         assert_eq!(command_for(&text("t"), none, false, true), Some(Command::Language));
         assert_eq!(command_for(&text("e"), none, false, true), Some(Command::Compose));
+        assert_eq!(command_for(&text("i"), none, false, true), Some(Command::ToggleToc));
+        assert_eq!(command_for(&text("i"), none, false, false), None);
         assert_eq!(command_for(&text("u"), none, false, false), Some(Command::Resume));
         assert_eq!(command_for(&text("t"), none, true, true), None);
         assert_eq!(command_for(&text("e"), none, true, true), None);
