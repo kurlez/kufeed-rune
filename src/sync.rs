@@ -851,47 +851,61 @@ fn load_gated_shard(
     let plain_name = format!("g{shard}.json");
     let bin_name = format!("g{shard}.bin");
     let valid = |bytes: &[u8]| serde_json::from_slice(bytes).ok().filter(|v| shard_contains(v, id, item));
-    if !force {
+    let cached = |client: &mut Client| {
         if let Some(data) = cache_read(db, &plain_name).and_then(|bytes| valid(&bytes)) {
-            return Ok(Some(data));
+            return Some(data);
         }
-    }
-
-    let key = reader_key(client, db, force, retry_scope)?;
-    if !force {
-        if let Some(bytes) = cache_read(db, &bin_name) {
-            if let Ok(plain) = crate::reader::decrypt_shard(&bytes, &key) {
-                if let Some(data) = valid(&plain) {
-                    cache_write(db, &plain_name, &plain);
-                    return Ok(Some(data));
-                }
-            }
-        }
-    }
-    loading::with_retry_delay(db, retry_scope, &format!("shard:{shard}"), force, || {
-        let path = format!("/read/g{shard}.bin");
-        let resp = get_renewing(client, db, &path)?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format!("无法下载全文分片（{}）", resp.status));
-        }
-        let plain = crate::reader::decrypt_shard(&resp.bytes, &key).or_else(|err| {
-            // The server may have rotated the key. Keep the old one unless the
-            // server supplies a different key.
-            match download_reader_key(client, db) {
-                Ok(next) if next != key => crate::reader::decrypt_shard(&resp.bytes, &next),
-                _ => Err(err),
-            }
-        })?;
-        let data: serde_json::Value = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
-        if !shard_contains(&data, id, item) {
-            // The published shard can lag the catalog. Keep the previous good
-            // files and let the caller try the per-article endpoint once.
-            return Ok(None);
-        }
-        cache_write(db, &bin_name, &resp.bytes);
+        let bytes = cache_read(db, &bin_name)?;
+        let key = reader_key(client, db, false, retry_scope).ok()?;
+        let plain = crate::reader::decrypt_shard(&bytes, &key).ok()?;
+        let data = valid(&plain)?;
         cache_write(db, &plain_name, &plain);
-        Ok(Some(data))
-    })
+        Some(data)
+    };
+    let fetch = |client: &mut Client| {
+        let key = reader_key(client, db, force, retry_scope)?;
+        loading::with_retry_delay(db, retry_scope, &format!("shard:{shard}"), force, || {
+            let asked_at = now_ms();
+            let path = format!("/read/g{shard}.bin");
+            let resp = get_renewing(client, db, &path)?;
+            if !(200..300).contains(&resp.status) {
+                return Err(format!("无法下载全文分片（{}）", resp.status));
+            }
+            let plain = crate::reader::decrypt_shard(&resp.bytes, &key).or_else(|err| {
+                // The server may have rotated the key. Keep the old one unless the
+                // server supplies a different key.
+                match download_reader_key(client, db) {
+                    Ok(next) if next != key => crate::reader::decrypt_shard(&resp.bytes, &next),
+                    _ => Err(err),
+                }
+            })?;
+            let data: serde_json::Value = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+            if !shard_contains(&data, id, item) {
+                // The published shard can lag the catalog. Keep the previous good
+                // files and let the caller try the per-article endpoint once.
+                return Ok(None);
+            }
+            cache_write(db, &bin_name, &resp.bytes);
+            cache_write(db, &plain_name, &plain);
+            let _ = db.set_meta(&format!("shard_at:{shard}"), &asked_at.to_string());
+            Ok(Some(data))
+        })
+    };
+    if force {
+        return fetch(client);
+    }
+    if !loading::shard_outdated(db, shard) || loading::shard_lags(db, retry_scope, shard) {
+        return cached(client).map_or_else(|| fetch(client), |data| Ok(Some(data)));
+    }
+    // An older copy is still better than nothing when the new one is unavailable.
+    let fresh = fetch(client);
+    if matches!(fresh, Ok(None)) {
+        loading::note_shard_lag(db, retry_scope, shard);
+    }
+    match fresh {
+        Ok(Some(data)) => Ok(Some(data)),
+        other => cached(client).map_or(other, |data| Ok(Some(data))),
+    }
 }
 
 fn reader_role(client: &mut Client, db: &Db, force: bool) -> String {
@@ -929,7 +943,7 @@ pub(crate) fn open_article(
     db: &Db,
     id: &str,
     image_max: u64,
-    ready: impl FnOnce(&loading::Documents),
+    ready: impl FnMut(&loading::Documents),
 ) -> Result<(), String> {
     ReaderBatch::new(client, db, false).with_source_fallback().fetch(client, db, id, image_max, false, ready)
 }

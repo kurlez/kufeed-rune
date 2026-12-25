@@ -314,3 +314,117 @@ fn a_failed_open_reports_the_server_error_not_the_fallback() {
     drop(db);
     let _ = std::fs::remove_dir_all(home);
 }
+
+// The published catalog gives no per-article revision, so a saved body can only
+// be checked against the catalog it was fetched under.
+struct Revising {
+    server: crate::api::mock::MockServer,
+    published: Arc<AtomicUsize>,
+    down: Arc<AtomicBool>,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+fn revising_server(admin: bool) -> Revising {
+    let published = Arc::new(AtomicUsize::new(1));
+    let down = Arc::new(AtomicBool::new(false));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (rev, broken, seen) = (published.clone(), down.clone(), log.clone());
+    let server = spawn(move |req| {
+        let rev = rev.load(Ordering::Relaxed);
+        let body = req.path.contains("/read/g2.bin") || req.path.contains("?id=");
+        if body {
+            seen.lock().unwrap().push(req.path.clone());
+        }
+        if body && broken.load(Ordering::Relaxed) {
+            return HttpResp::json(503, "{}");
+        }
+        match req.path.as_str() {
+            "/read/pub.json" | "/api/fulltext?f=pub" => {
+                let g = if admin { r#""g":2,"# } else { "" };
+                let entry = format!(r#"{{{g}"tabs":["sum","web"],"sum":{{"html":"摘要 {rev}"}}}}"#);
+                HttpResp::json(200, &format!(r#"{{"imgs":{{}},"items":{{"article1":{entry},"article2":{entry}}}}}"#))
+            }
+            "/read/g2.bin" => {
+                let data = format!(r#"{{"article1":{{"web":"正文 {rev}"}},"article2":{{"web":"另一篇 {rev}"}}}}"#);
+                let bytes = crate::reader::encrypt_shard(data.as_bytes(), "fixture-key", [rev as u8; 12]).unwrap();
+                HttpResp::bytes(200, "application/octet-stream", bytes)
+            }
+            path if path.contains("?id=") => HttpResp::json(200, &format!(r#"{{"web":"正文 {rev}"}}"#)),
+            _ => HttpResp::json(404, "{}"),
+        }
+    });
+    Revising { server, published, down, log }
+}
+
+#[test]
+fn a_revised_article_is_shown_from_cache_then_replaced_once_per_catalog() {
+    for admin in [true, false] {
+        let role = if admin { "admin" } else { "member" };
+        let Revising { server, published, down, log } = revising_server(admin);
+        let home = tests::tmp();
+        let db = Db::open(&home).unwrap();
+        db.set_meta("role", role).unwrap();
+        db.set_meta("reader_key", "fixture-key").unwrap();
+        let mut client = Client::new(&server.url, CookieJar::default()).unwrap();
+        let open = |client: &mut Client| {
+            let mut shown = Vec::new();
+            open_article(client, &db, "article1", 0, |docs| {
+                shown.push(docs[&("article1".to_owned(), "web".to_owned())].clone())
+            })
+            .unwrap();
+            // Millisecond timestamps order the catalog and the saved text.
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            shown
+        };
+        assert_eq!(open(&mut client), ["正文 1"]);
+        assert_eq!(open(&mut client), ["正文 1"]);
+        assert_eq!(log.lock().unwrap().len(), 1, "{role}: an unchanged catalog needs no request");
+
+        published.store(2, Ordering::Relaxed);
+        pull_pub(&mut client, &db, role).unwrap();
+        assert_eq!(open(&mut client), ["正文 1", "正文 2"], "{role}");
+        assert_eq!(open(&mut client), ["正文 2"]);
+        assert_eq!(log.lock().unwrap().len(), 2, "{role}: one request per catalog");
+
+        // A failed check keeps the saved text and is not repeated on every open.
+        published.store(3, Ordering::Relaxed);
+        pull_pub(&mut client, &db, role).unwrap();
+        down.store(true, Ordering::Relaxed);
+        assert_eq!(open(&mut client), ["正文 2"]);
+        let asked = log.lock().unwrap().len();
+        assert_eq!(open(&mut client), ["正文 2"]);
+        assert_eq!(log.lock().unwrap().len(), asked, "{role}");
+        assert!(db.body_outdated("article1").unwrap(), "a failed check does not count as confirmed");
+        drop(db);
+        let _ = std::fs::remove_dir_all(home);
+    }
+}
+
+#[test]
+fn an_article_first_read_after_a_new_catalog_does_not_come_from_the_old_shard() {
+    let Revising { server, published, down, log } = revising_server(true);
+    let home = tests::tmp();
+    let db = Db::open(&home).unwrap();
+    db.set_meta("role", "admin").unwrap();
+    db.set_meta("reader_key", "fixture-key").unwrap();
+    let mut client = Client::new(&server.url, CookieJar::default()).unwrap();
+    fetch_article(&mut client, &db, "article1", 0).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    published.store(2, Ordering::Relaxed);
+    pull_pub(&mut client, &db, "admin").unwrap();
+
+    let precache = |client: &mut Client, db: &Db| warm_articles(client, db, &["article2".into()], 0, || true, |_, _| {});
+    precache(&mut client, &db);
+    assert_eq!(db.document("article2", "web").unwrap().as_deref(), Some("另一篇 2"));
+    assert_eq!(log.lock().unwrap().len(), 2, "the shard is downloaded once more");
+
+    // With the server down, the older shard still fills the gap.
+    published.store(3, Ordering::Relaxed);
+    pull_pub(&mut client, &db, "admin").unwrap();
+    down.store(true, Ordering::Relaxed);
+    rusqlite::Connection::open(home.join("feed.sqlite")).unwrap().execute("DELETE FROM documents WHERE item_id='article2' AND tab='web'", []).unwrap();
+    precache(&mut client, &db);
+    assert_eq!(db.document("article2", "web").unwrap().as_deref(), Some("另一篇 2"));
+    drop(db);
+    let _ = std::fs::remove_dir_all(home);
+}

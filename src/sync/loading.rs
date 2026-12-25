@@ -80,6 +80,20 @@ pub(super) fn with_retry_delay<T>(
 // every open cannot help before the next publish, which changes the revision.
 const LACKING_DELAY: Duration = Duration::from_secs(10 * 60);
 
+/// The catalog was republished after this shard was downloaded.
+pub(super) fn shard_outdated(db: &Db, shard: i64) -> bool {
+    let at = |key: &str| db.meta(key).ok().flatten().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    at(&format!("shard_at:{shard}")) < at("catalog_changed_at")
+}
+
+pub(super) fn shard_lags(db: &Db, scope: &str, shard: i64) -> bool {
+    recent_failure(db, scope, &format!("lag:{shard}"), false).is_some()
+}
+
+pub(super) fn note_shard_lag(db: &Db, scope: &str, shard: i64) {
+    delay_retry(db, scope, &format!("lag:{shard}"), LACKING_DELAY, "");
+}
+
 struct CachedCatalog {
     home: std::path::PathBuf,
     scope: String,
@@ -224,6 +238,10 @@ fn download_catalog(
         cache_write(db, "pub.json", &resp.bytes);
         let meta = meta.ok_or("阅读目录缺少版本")?;
         let revision = meta.body_hash.clone();
+        if db.meta("catalog_revision").ok().flatten().as_ref() != Some(&revision) {
+            db.set_meta("catalog_changed_at", &now_ms().to_string())
+                .map_err(|e| e.to_string())?;
+        }
         db.set_meta("catalog_scope", scope)
             .map_err(|e| e.to_string())?;
         db.set_meta("catalog_path", path)
@@ -326,6 +344,9 @@ impl ReaderBatch {
                         .filter_map(|(k, doc)| doc.map(|d| (id.to_owned(), k.into(), d.html)))
                         .collect();
                     db.put_documents(&rows).map_err(|e| e.to_string())?;
+                    if !shard_outdated(db, shard) {
+                        db.confirm_bodies(id).map_err(|e| e.to_string())?;
+                    }
                     return Ok(());
                 }
             }
@@ -359,6 +380,7 @@ impl ReaderBatch {
                 return Err("正文响应为空".into());
             }
             db.put_documents(&rows).map_err(|e| e.to_string())?;
+            db.confirm_bodies(id).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -370,7 +392,7 @@ impl ReaderBatch {
         id: &str,
         image_max: u64,
         force: bool,
-        ready: impl FnOnce(&Documents),
+        mut ready: impl FnMut(&Documents),
     ) -> Result<(), String> {
         let lock = resource_lock(db, &format!("article:{id}"));
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -447,10 +469,28 @@ impl ReaderBatch {
         if !readable(&docs) {
             return result;
         }
+        ready(&docs);
+        // The catalog does not say which articles were revised. Show the saved
+        // text at once, then ask for this one again after each new catalog.
+        let revised = format!("revised:{id}");
+        if self.allow_source
+            && !force
+            && db.body_outdated(id).unwrap_or(false)
+            && recent_failure(db, &scope, &revised, false).is_none()
+        {
+            let _ = self.load_body(client, db, id, false);
+            if db.body_outdated(id).unwrap_or(false) {
+                delay_retry(db, &scope, &revised, LACKING_DELAY, "");
+            }
+            let latest = load()?;
+            if latest != docs {
+                ready(&latest);
+                docs = latest;
+            }
+        }
         // Image loads have their own locks. Release the article once its text
         // is committed, so an open can join a prefetch during a slow download.
         drop(_guard);
-        ready(&docs);
         let bodies: Vec<_> = docs
             .into_iter()
             .filter_map(|((_, tab), body)| {

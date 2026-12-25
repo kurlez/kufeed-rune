@@ -794,6 +794,26 @@ impl Db {
         Ok(())
     }
 
+    /// Whether a saved body predates the reading catalog and may since have been
+    /// revised. Summaries come with the catalog, so they are always current.
+    pub fn body_outdated(&self, item_id: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM documents WHERE item_id=?1 AND tab IN ('full','web')
+             AND fetched_at < (SELECT CAST(v AS INTEGER) FROM meta WHERE k='catalog_changed_at'))",
+            [item_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The server confirmed these bodies, whether or not the text changed.
+    pub fn confirm_bodies(&self, item_id: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE documents SET fetched_at=?2 WHERE item_id=?1 AND tab IN ('full','web')",
+            params![item_id, now_ms()],
+        )?;
+        Ok(())
+    }
+
     pub fn document(&self, item_id: &str, tab: &str) -> Result<Option<String>, StoreError> {
         Ok(self
             .conn

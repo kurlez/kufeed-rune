@@ -340,6 +340,12 @@ pub(super) fn open_article(s: &mut AppState, id: &str, tx: &mut Tx) {
     prepare_open_article(s);
 }
 
+fn needs_request(s: &AppState, complete: bool, images_ready: bool) -> bool {
+    // Saved text is shown at once, and replaced if the server has revised it.
+    let maybe_revised = || Db::open(&s.home).is_ok_and(|db| db.body_outdated(&s.open_id).unwrap_or(false));
+    !complete || s.link != Link::Offline && (!images_ready || maybe_revised())
+}
+
 /// Load what the open article still lacks. Re-run on reconnection without
 /// re-opening the article or resetting its scroll offset.
 pub(super) fn prepare_open_article(s: &mut AppState) {
@@ -371,7 +377,7 @@ pub(super) fn prepare_open_article(s: &mut AppState) {
     // the article the user is waiting for from being requested.
     let offline = s.link == Link::Offline;
     let mut jobs = vec![];
-    if !complete || !images_ready && !offline {
+    if needs_request(s, complete, images_ready) {
         jobs.push(id.to_owned());
     }
     if s.auto_precache && !offline {
@@ -658,6 +664,26 @@ mod tests {
         assert_eq!((active_tab(&s).as_str(), s.scroll_y), ("full", 40.0));
         let (shown, s) = screen(s);
         assert!(shown.contains("完整译文") && !shown.contains("暂时没有取到"));
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn a_complete_article_is_checked_again_after_a_new_catalog_and_keeps_its_place() {
+        let (mut s, db) = library("revised", vec![article("a", &["full"])]);
+        db.put_document("a", "full", "<p>旧译文</p>").unwrap();
+        open_article(&mut s, "a", &mut Tx::default());
+        assert!(!needs_request(&s, true, true));
+        db.set_meta("catalog_changed_at", &(now_ms() + 1000).to_string()).unwrap();
+        assert!(needs_request(&s, true, true));
+        s.link = Link::Offline;
+        assert!(!needs_request(&s, true, true));
+        assert!(needs_request(&s, false, true), "an open without a body asks even when marked offline");
+
+        s.scroll_y = 40.0;
+        merge_docs(&mut s, HashMap::from([(("a".to_owned(), "full".to_owned()), "<p>新译文</p>".to_owned())]));
+        assert_eq!((active_tab(&s).as_str(), s.scroll_y), ("full", 40.0));
+        let (shown, s) = screen(s);
+        assert!(shown.contains("新译文") && !shown.contains("旧译文"));
         let _ = std::fs::remove_dir_all(s.home);
     }
 
