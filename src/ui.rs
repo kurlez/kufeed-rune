@@ -4472,39 +4472,13 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     dispatch(s, command, tx) || command == Command::Escape
 }
 
-fn apply_windows_window_icon() {
-    #[cfg(windows)]
-    {
-        std::thread::spawn(|| {
-            use std::ffi::OsStr;
-            use std::os::windows::ffi::OsStrExt;
-            use windows_sys::Win32::Foundation::HWND;
-            use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                FindWindowW, LoadIconW, SendMessageW, ICON_BIG, ICON_SMALL, WM_SETICON,
-            };
-            let title: Vec<u16> = OsStr::new("每日推荐").encode_wide().chain(Some(0)).collect();
-            for _ in 0..40 {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                unsafe {
-                    let hwnd: HWND = FindWindowW(std::ptr::null(), title.as_ptr());
-                    if hwnd.is_null() {
-                        continue;
-                    }
-                    let module = GetModuleHandleW(std::ptr::null());
-                    let icon = LoadIconW(module, 1 as *const u16);
-                    if !icon.is_null() {
-                        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
-                        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as isize);
-                    }
-                    break;
-                }
-            }
-        });
-    }
-}
+#[cfg(windows)]
+mod windows_startup;
 
 pub fn run() {
+    // On Windows GNU the pre-main constructor can be skipped. Without these
+    // hooks Rune lays out the controls but submits an empty paint list.
+    rune::ensure_el_hooks();
     let spec = AppSpec {
         min_size: Some((980.0, 680.0)),
         scenes: &[
@@ -4555,15 +4529,17 @@ pub fn run() {
         poll: Some(poll),
         ..AppSpec::new("每日推荐", (1180.0, 760.0), boot, view)
     };
-    apply_windows_window_icon();
     let app = App::new(spec).color_scheme(ColorScheme::System);
     let handle = app.handle();
-    app.init(move || {
+    let init = move || {
         let mut state = boot();
         state.handle = Some(handle);
         state
-    })
-    .run();
+    };
+    #[cfg(windows)]
+    windows_startup::run(app, init);
+    #[cfg(not(windows))]
+    app.init(init).run();
 }
 
 #[cfg(test)]
