@@ -357,26 +357,33 @@ pub fn external_domain(url: &str) -> String {
     }
 }
 
+/// Percent-encode quotes, spaces and control characters so a feed URL is one
+/// inert argument to the platform's opener.
+fn browser_url(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    (matches!(parsed.scheme(), "https" | "http") && parsed.has_host()).then(|| parsed.to_string())
+}
+
 pub fn open_external(url: &str) {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    let Some(url) = browser_url(url) else {
         return;
-    }
+    };
     if cfg!(test) || headless_capture() || std::env::var("DAILY_FEED_NO_OPEN").ok().as_deref() == Some("1") {
         return;
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        let _ = std::process::Command::new("open").arg(&url).spawn();
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = windows_command("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
+        // `cmd /C start` treats an unquoted `&` as a command separator, which
+        // truncates query strings and would run whatever follows it.
+        let _ = windows_command("rundll32.exe").args(["url.dll,FileProtocolHandler", &url]).spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
     }
 }
 
@@ -414,6 +421,19 @@ pub fn absolute_url(base: &str, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_urls_keep_every_query_parameter_and_stay_one_argument() {
+        assert_eq!(
+            browser_url("https://example.test/watch?v=a&t=12&list=b#part").as_deref(),
+            Some("https://example.test/watch?v=a&t=12&list=b#part")
+        );
+        let odd = browser_url("https://example.test/a b?q=\"x\" & calc#\"y z").unwrap();
+        assert!(!odd.contains([' ', '"', '\t', '\n']), "{odd}");
+        for bad in ["", "calc.exe", "file:///C:/Windows/System32/calc.exe", "javascript:alert(1)", "https://"] {
+            assert!(browser_url(bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn default_server_is_kufeed_app() {
