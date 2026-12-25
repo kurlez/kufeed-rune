@@ -298,3 +298,19 @@ fn a_failed_feed_save_still_uploads_the_users_changes() {
     drop(db);
     let _ = std::fs::remove_dir_all(home);
 }
+
+#[test]
+fn a_failed_open_reports_the_server_error_not_the_fallback() {
+    let site = spawn(|_| HttpResp::json(404, "{}"));
+    let server = spawn(|req| match req.path.as_str() {
+        "/api/fulltext?f=pub" => HttpResp::json(200, r#"{"imgs":{},"items":{"article1":{"tabs":["full"]}}}"#),
+        _ => HttpResp::json(503, "{}"),
+    });
+    let (home, db) = library("member");
+    let feed = serde_json::json!({"updated":"1","items":[{"id":"article1","title":"一","url":site.url}]});
+    pull_feed(&db, &feed.to_string(), &mut SyncStats::default()).unwrap();
+    let error = open_article(&mut client(&server.url), &db, "article1", 0, |_| {}).unwrap_err();
+    assert!(error.contains("503"), "{error}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(home);
+}

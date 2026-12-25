@@ -430,13 +430,17 @@ impl ReaderBatch {
             {
                 // A failed prefetch may suppress the API call above. The source
                 // is a distinct request that only foreground opens can issue.
-                result = with_retry_delay(
+                let source = with_retry_delay(
                     db,
                     &self.retry_scope,
                     &format!("source:{id}"),
                     force,
                     || fetch_external_article(client, db, id, &url, image_max),
                 );
+                // Report why the server had no version, not the fallback.
+                if source.is_ok() || result.is_ok() {
+                    result = source;
+                }
                 docs = load()?;
             }
         }
