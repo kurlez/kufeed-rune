@@ -1,6 +1,6 @@
 //! The displayed rows, keyboard selection and reader order share one mapping.
 //! An opinion may link to a local article or have its own reader document.
-use super::feed::{accent, serif, tab};
+use super::feed::{accent, heading_font, tab};
 use super::*;
 use std::rc::Rc;
 
@@ -67,7 +67,7 @@ pub(super) fn mark_unread(s: &mut AppState, id: &str) {
 fn empty(k: &Kit, label: &str) -> El {
     col().w_full().py(48.0).items_center().child(
         text(label.to_owned())
-            .font(serif(17.0))
+            .font(heading_font(17.0))
             .color(k.c.text_weak),
     )
 }
@@ -81,7 +81,7 @@ fn heading(k: &Kit, title: &str, detail: String) -> El {
         .items_center()
         .child(
             text(title.to_owned())
-                .font(serif(20.0))
+                .font(heading_font(20.0))
                 .color(k.c.text_strong),
         )
         .child(
@@ -205,7 +205,7 @@ fn article_row(s: &AppState, entry: &Article, active: bool) -> El {
         .child(header)
         .child(
             text(title.clone())
-                .font(serif(17.5))
+                .font(heading_font(17.5))
                 .color(k.c.text_strong)
                 .wrap()
                 .max_lines(2),
@@ -400,7 +400,7 @@ fn profile(s: &AppState, k: &Kit) -> El {
     };
     let mut header = col().w_full().gap(6.0).pb(18.0).child(
         text(person.name.clone())
-            .font(serif(21.0))
+            .font(heading_font(21.0))
             .color(k.c.text_strong)
             .wrap(),
     );

@@ -119,8 +119,8 @@ pub(super) fn accent(k: &Kit) -> Color {
     rune::hex(if k.dark { "#ee998b" } else { "#aa2931" }).unwrap_or(k.c.text_accent)
 }
 
-pub(super) fn serif(px: f32) -> TextStyle {
-    TextStyle::new(px, 650.0).family(READER_SERIF).lh(px * 1.38)
+pub(super) fn heading_font(px: f32) -> TextStyle {
+    TextStyle::new(px, 650.0).family(FONTS.heading).lh(px * 1.38)
 }
 
 fn header(s: &AppState, k: &Kit) -> El {
@@ -187,7 +187,7 @@ fn header(s: &AppState, k: &Kit) -> El {
                 .child(app_icon_el(s))
                 .child(
                     text("每日推荐")
-                        .font(serif(21.0).tracking(1.0))
+                        .font(heading_font(21.0).tracking(1.0))
                         .color(k.c.text_strong),
                 ),
         )
@@ -480,7 +480,7 @@ fn feed_heading(s: &AppState, k: &Kit, ids: &[String]) -> El {
         .items_center()
         .px(24.0)
         .gap(15.0)
-        .child(text(heading).font(serif(20.0)).color(k.c.text_strong))
+        .child(text(heading).font(heading_font(20.0)).color(k.c.text_strong))
         .child(
             text(if s.search_results.pending {
                 "检索中…".into()
@@ -567,7 +567,7 @@ fn resume(s: &AppState, k: &Kit) -> El {
             .child(text("继续上次阅读").font(meta_style()).color(accent(k)))
             .child(
                 text(item.title.clone())
-                    .font(serif(14.0))
+                    .font(heading_font(14.0))
                     .color(k.c.text_strong)
                     .truncate()
                     .grow(1.0),
@@ -610,7 +610,7 @@ pub(super) fn feed_view(s: &AppState, k: &Kit) -> El {
             .grow(1.0)
             .center()
             .gap(14.0)
-            .child(text(msg).font(serif(19.0)).color(k.c.text_weak));
+            .child(text(msg).font(heading_font(19.0)).color(k.c.text_weak));
         if !busy {
             empty = empty.child(
                 Button::new(if s.items.is_empty() {
@@ -715,7 +715,7 @@ fn topic_card(s: &AppState, k: &Kit, id: &str, ids: &[String]) -> El {
                 )
                 .child(
                     text(title.to_owned())
-                        .font(serif(18.0))
+                        .font(heading_font(18.0))
                         .color(k.c.text_strong)
                         .wrap()
                         .max_lines(2),
@@ -787,7 +787,7 @@ fn card(s: &AppState, k: &Kit, id: &str) -> El {
         )
         .child(
             text(item.title.clone())
-                .font(serif(17.5))
+                .font(heading_font(17.5))
                 .color(if read { k.c.text_weak } else { k.c.text_strong })
                 .wrap()
                 .max_lines(3),

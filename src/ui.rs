@@ -18,6 +18,8 @@ mod caching;
 use caching::{start_reader_sync, start_reading_cache, Jobs};
 mod feed;
 use feed::{shell, feed_view, visible_ids, search_changed};
+mod fonts;
+use fonts::FONTS;
 mod library;
 use library::{done_view, opinions_view};
 mod navigation;
@@ -599,9 +601,6 @@ fn title_style() -> TextStyle {
     TextStyle::new(16.0, 620.0).lh(22.0)
 }
 
-const READER_SERIF: rune::Family =
-    rune::Family::Named("Songti SC, SimSun, Noto Serif CJK SC, Noto Serif SC");
-
 fn reader_title_style() -> TextStyle {
     TextStyle::new(28.0, 650.0).lh(36.0)
 }
@@ -628,7 +627,7 @@ fn reader_heading_style(s: &AppState, level: u8) -> TextStyle {
     } else {
         px + 2.0
     };
-    TextStyle::new(size, 650.0).family(READER_SERIF).lh(size * 1.35)
+    TextStyle::new(size, 650.0).family(FONTS.heading).lh(size * 1.35)
 }
 
 fn reader_md_style(s: &AppState, k: &Kit) -> MarkdownStyle {
@@ -638,7 +637,7 @@ fn reader_md_style(s: &AppState, k: &Kit) -> MarkdownStyle {
         .heading_font(1, reader_heading_style(s, 1))
         .heading_font(2, reader_heading_style(s, 2))
         .heading_font(3, reader_heading_style(s, 3))
-        .code_block_font(TextStyle::new((px - 1.0).max(12.0), 400.0).lh(px * 1.5))
+        .code_block_font(TextStyle::new((px - 1.0).max(12.0), 400.0).family(FONTS.code).lh(px * 1.5))
 }
 
 fn meta_style() -> TextStyle {
@@ -792,11 +791,12 @@ fn page_body(s: &AppState, k: &Kit) -> El {
 
 fn login_view(s: &AppState, k: &Kit) -> El {
     let busy = s.link == Link::Syncing;
-    let serif = READER_SERIF;
     let paper = if s.dark { k.c.page } else { rune::hex("#faf9f5").unwrap_or(k.c.page) };
     let line = if s.dark { hairline(s, k) } else { rune::hex("#d8d5cb").unwrap_or(k.c.border_muted) };
     let accent = if s.dark { k.c.text_accent } else { rune::hex("#a82b2b").unwrap_or(k.c.text_accent) };
-    let heading = TextStyle::new(25.0, 700.0).family(serif).lh(36.0);
+    let heading = TextStyle::new(25.0, 700.0).family(FONTS.heading).lh(36.0);
+    let lead = TextStyle::new(15.0, 400.0).family(FONTS.heading).lh(24.0);
+    let lead = if FONTS.italic_lead { lead.italic() } else { lead };
     let field = |label: &'static str, edit: &TextEdit, input: TextInput| {
         col()
             .w_full()
@@ -866,7 +866,7 @@ fn login_view(s: &AppState, k: &Kit) -> El {
         .child(el().h(10.0))
         .child(
             text("每日推荐目前只对受邀和审批通过的账号开放。")
-                .font(TextStyle::new(15.0, 400.0).family(serif).italic().lh(24.0))
+                .font(lead)
                 .color(k.c.text_weak)
                 .wrap(),
         )
@@ -1129,7 +1129,7 @@ fn reader_view(s: &AppState) -> El {
     } else if let Some(opinion) = people_item {
         article = article.child(text(format!("观点  ·  {}", opinion.date)).font(meta_style()).color(k.c.text_accent));
     }
-    article = article.child(text(title).font(reader_title_style().family(READER_SERIF)).color(k.c.text_strong).wrap());
+    article = article.child(text(title).font(reader_title_style().family(FONTS.heading)).color(k.c.text_strong).wrap());
     if let Some(item) = item {
         article = article.child(reader_meta_line(s, k, item));
         if matches!(item.kind.as_str(), "video" | "podcast" | "book" | "series") {
@@ -4521,10 +4521,7 @@ pub fn run() {
             ("iter4-people", scene_iter4_people),
         ],
         on_key: Some(on_key),
-        families: (
-            "WenQuanYi Micro Hei, PingFang SC, Hiragino Sans GB, Microsoft YaHei UI, Microsoft YaHei, Noto Sans CJK SC, Noto Sans SC, Droid Sans Fallback, Inter",
-            "ui-monospace",
-        ),
+        families: (FONTS.sans, FONTS.mono),
         setup: Some(setup),
         poll: Some(poll),
         ..AppSpec::new("每日推荐", (1180.0, 760.0), boot, view)
