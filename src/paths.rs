@@ -70,8 +70,7 @@ pub fn write_bootstrap_cache_dir_at(path: &Path, dir: Option<&Path>) -> Result<(
         Some(dir) => serde_json::json!({ "cache_dir": dir.to_string_lossy() }).to_string(),
         None => serde_json::json!({ "cache_dir": "" }).to_string(),
     };
-    std::fs::write(path, body).map_err(|e| e.to_string())?;
-    restrict_file(path);
+    write_private(path, body.as_bytes())?;
     Ok(())
 }
 
@@ -140,6 +139,39 @@ pub fn prepare_cache_dir(path: &Path) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
+/// Replace a file in one step. A crash or a concurrent reader sees either the
+/// old contents or the new ones, never a truncated file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().ok_or("文件路径无效")?.to_string_lossy();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(".{name}.{}-{seq}.tmp", std::process::id()));
+    std::fs::write(&temp, bytes)
+        .and_then(|()| {
+            // Unix permissions follow the renamed file, so set them first.
+            #[cfg(unix)]
+            restrict_file(&temp);
+            std::fs::rename(&temp, path)
+        })
+        .or_else(|_| {
+            // Windows can refuse to replace a file that another program holds
+            // open or that lacks delete permission. It may still be writable.
+            let _ = std::fs::remove_file(&temp);
+            std::fs::write(path, bytes)
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Like `write_atomic`, for a file that only this user may read.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic(path, bytes)?;
+    // The replacement starts with the directory's permissions on Windows.
+    #[cfg(windows)]
+    restrict_acl(path);
+    Ok(())
+}
+
 pub fn copy_cache_if_empty(from: &Path, to: &Path) -> Result<bool, String> {
     if from == to {
         return Ok(false);
@@ -151,17 +183,19 @@ pub fn copy_cache_if_empty(from: &Path, to: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
-    for name in ["feed.sqlite", "feed.sqlite-wal", "feed.sqlite-shm", "session.cookies.json"] {
-        let src = from.join(name);
-        if src.exists() {
-            std::fs::copy(&src, to.join(name)).map_err(|e| e.to_string())?;
-        }
+    let cookies = from.join("session.cookies.json");
+    if cookies.exists() {
+        std::fs::copy(&cookies, to.join("session.cookies.json")).map_err(|e| e.to_string())?;
     }
     for name in ["images", "reader-cache"] {
         let src = from.join(name);
         if src.is_dir() {
             copy_dir(&src, &to.join(name))?;
         }
+    }
+    // Last, because its presence marks the target as a complete library.
+    if from.join("feed.sqlite").exists() {
+        crate::store::copy_database(from, to)?;
     }
     Ok(true)
 }
@@ -241,24 +275,29 @@ pub fn restrict_file(path: &Path) {
     }
     #[cfg(windows)]
     {
-        if !claim_restrict(path) {
-            return;
+        if claim_restrict(path) {
+            restrict_acl(path);
         }
-        let user = std::env::var("USERNAME").unwrap_or_default();
-        if user.is_empty() {
-            return;
-        }
-        let _ = windows_command("icacls")
-            .arg(path)
-            .arg("/inheritance:r")
-            .arg("/grant:r")
-            .arg(format!("{user}:(R,W)"))
-            .status();
     }
     #[cfg(all(not(unix), not(windows)))]
     {
         let _ = path;
     }
+}
+
+#[cfg(windows)]
+fn restrict_acl(path: &Path) {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    if user.is_empty() {
+        return;
+    }
+    // Delete permission lets a later save replace the file.
+    let _ = windows_command("icacls")
+        .arg(path)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .arg(format!("{user}:(R,W,D)"))
+        .status();
 }
 
 #[cfg(windows)]
@@ -496,13 +535,34 @@ mod tests {
         assert_eq!(read_bootstrap_cache_dir_at(&boot).as_deref(), Some(custom.as_path()));
         let from = root.join("from");
         std::fs::create_dir_all(from.join("images")).unwrap();
-        std::fs::write(from.join("feed.sqlite"), b"db").unwrap();
+        // Keep a connection open, so the latest edit is still in the WAL file.
+        let live = crate::store::Db::open(&from).unwrap();
+        live.set_read("article1", true, 10, "manual").unwrap();
         std::fs::write(from.join("session.cookies.json"), b"{}").unwrap();
         std::fs::write(from.join("images").join("a"), b"img").unwrap();
         let to = root.join("to");
         assert!(copy_cache_if_empty(&from, &to).unwrap());
-        assert_eq!(std::fs::read(to.join("feed.sqlite")).unwrap(), b"db");
+        assert!(crate::store::Db::open(&to).unwrap().has_pending().unwrap());
+        assert_eq!(std::fs::read(to.join("images").join("a")).unwrap(), b"img");
         assert!(!copy_cache_if_empty(&from, &to).unwrap());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn replacing_a_file_leaves_whole_contents_for_concurrent_readers() {
+        let root = std::env::temp_dir().join(format!("df-atomic-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("session.json");
+        let body = |n: u8| vec![b'a' + n; 200_000];
+        write_atomic(&path, &body(0)).unwrap();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| (0..60).for_each(|n| write_atomic(&path, &body(n % 20)).unwrap()));
+            while !writer.is_finished() {
+                let Ok(bytes) = std::fs::read(&path) else { continue };
+                assert!(bytes.len() == 200_000 && bytes.iter().all(|b| *b == bytes[0]));
+            }
+        });
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "temporary files are cleaned up");
         let _ = std::fs::remove_dir_all(root);
     }
 

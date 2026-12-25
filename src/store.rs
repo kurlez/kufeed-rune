@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::model::{
     Item, ParsedFeed, ProgressRec, ReadOp, ReadRec, Source, TodoDraft, TodoItem, TodoOp, Topic,
@@ -42,6 +42,12 @@ pub struct FeedDelta {
     pub updated: usize,
     pub skipped: usize,
 }
+
+const SCHEMA_VERSION: i64 = 6;
+
+// An article can drop out of one snapshot and return in the next. Keep its
+// bodies this long before clearing them.
+const LEFT_KEEP_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -155,13 +161,14 @@ impl Db {
         let db_path = home.join("feed.sqlite");
         let conn = Connection::open(&db_path)?;
         restrict_file(&db_path);
+        // Changing the journal mode also needs a lock when two windows start.
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.pragma_update(None, "mmap_size", 67_108_864i64)?;
         conn.pragma_update(None, "cache_size", -16_000i64)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         let db = Self {
             conn,
             home: home.to_path_buf(),
@@ -170,11 +177,23 @@ impl Db {
         Ok(db)
     }
 
+    /// Take the write lock before reading. A deferred transaction that reads
+    /// first fails at once, ignoring busy_timeout, if another connection
+    /// commits before its first write.
+    fn write(&self) -> Result<Transaction<'_>, StoreError> {
+        Ok(Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?)
+    }
+
     fn migrate(&self) -> Result<(), StoreError> {
-        let version: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if self.user_version()? >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        // One transaction, so an interrupted upgrade starts again from the old
+        // version. Another connection may have finished it while we waited.
+        let tx = self.write()?;
+        let version = self.user_version()?;
         if version == 0 {
             self.conn.execute_batch(SCHEMA)?;
-            self.conn.pragma_update(None, "user_version", 1i64)?;
         }
         if version < 5 {
             self.conn.execute_batch(
@@ -208,10 +227,6 @@ impl Db {
             // Article scroll pixels must never be posted as video progress.
             self.conn
                 .execute("DELETE FROM outbox WHERE kind='progress'", [])?;
-            self.conn.pragma_update(None, "user_version", 3i64)?;
-        }
-        if version < 4 {
-            self.conn.pragma_update(None, "user_version", 4i64)?;
         }
         if version < 5 {
             self.conn.execute_batch(
@@ -219,9 +234,49 @@ impl Db {
                  CREATE INDEX IF NOT EXISTS idx_documents_item ON documents(item_id, tab);
                  CREATE INDEX IF NOT EXISTS idx_sync_meta_endpoint ON sync_meta(endpoint, body_hash);",
             )?;
-            self.conn.pragma_update(None, "user_version", 5i64)?;
         }
+        if version < 6 {
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS item_alias (
+                    alias TEXT PRIMARY KEY,
+                    id TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_item_alias_id ON item_alias(id);
+                CREATE TABLE IF NOT EXISTS item_left (
+                    id TEXT PRIMARY KEY,
+                    at INTEGER NOT NULL
+                );",
+            )?;
+            let aliases = self.fold_items(&self.load_feed_cards()?)?;
+            for alias in aliases.keys() {
+                self.conn.execute("DELETE FROM items WHERE id=?1", [alias])?;
+            }
+        }
+        if version < SCHEMA_VERSION {
+            self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Record which feed ids are hidden behind another entry for the same
+    /// article. User state and bodies stay under their own ids and are resolved
+    /// when read, so nothing is lost if a later feed separates them again.
+    fn fold_items(&self, items: &[Item]) -> Result<HashMap<String, String>, StoreError> {
+        let aliases = crate::dedupe::aliases(items);
+        if aliases != self.load_aliases()? {
+            self.conn.execute("DELETE FROM item_alias", [])?;
+            for (alias, id) in &aliases {
+                self.conn.execute("INSERT INTO item_alias(alias, id) VALUES(?1,?2)", [alias, id])?;
+            }
+        }
+        Ok(aliases)
+    }
+
+    pub fn load_aliases(&self) -> Result<HashMap<String, String>, StoreError> {
+        let mut stmt = self.conn.prepare("SELECT alias, id FROM item_alias")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn sync_meta(&self, endpoint: &str) -> Result<Option<SyncMeta>, StoreError> {
@@ -260,15 +315,20 @@ impl Db {
     }
 
     pub fn load_documents_for(&self, item_id: &str) -> Result<HashMap<(String, String), String>, StoreError> {
+        // A body stored under a duplicate id fills a gap, but never replaces
+        // the article's own copy.
         let mut stmt = self.conn.prepare(
-            "SELECT item_id, tab, body FROM documents WHERE item_id=?1 AND tab != '检索' ORDER BY fetched_at",
+            "SELECT tab, body FROM documents
+             WHERE (item_id=?1 OR item_id IN (SELECT alias FROM item_alias WHERE id=?1)) AND tab != '检索'
+             ORDER BY item_id=?1, fetched_at",
         )?;
-        let rows = stmt
-            .query_map([item_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        let rows = stmt.query_map([item_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = HashMap::new();
         for row in rows {
-            let (id, tab, body) = row?;
-            out.insert((id, stored_tab(&tab)), body);
+            let (tab, body) = row?;
+            if !body.trim().is_empty() {
+                out.insert((item_id.to_owned(), stored_tab(&tab)), body);
+            }
         }
         Ok(out)
     }
@@ -296,10 +356,15 @@ impl Db {
 
     pub fn upsert_feed_incremental(&self, feed: &ParsedFeed) -> Result<FeedDelta, StoreError> {
         let mut delta = FeedDelta::default();
-        let tx = self.conn.unchecked_transaction()?;
-        let mut keep = std::collections::HashSet::new();
+        let tx = self.write()?;
+        // An empty list is never a reason to clear the library.
+        if !feed.items.is_empty() {
+            delta.updated += self.retire_missing(&feed.items)?;
+        }
         for it in &feed.items {
-            keep.insert(it.id.clone());
+            if self.is_alias(&it.id)? {
+                continue;
+            }
             let prev: Option<String> = tx
                 .query_row("SELECT raw_json FROM items WHERE id=?1", [&it.id], |r| r.get(0))
                 .optional()?;
@@ -332,20 +397,6 @@ impl Db {
                     it.raw,
                 ],
             )?;
-        }
-        if !feed.items.is_empty() || !feed.updated.is_empty() {
-            let mut stmt = tx.prepare("SELECT id FROM items")?;
-            let ids = stmt
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(stmt);
-            for id in ids {
-                if !keep.contains(&id) {
-                    tx.execute("DELETE FROM items WHERE id=?1", [&id])?;
-                    tx.execute("DELETE FROM documents WHERE item_id=?1", [&id])?;
-                    delta.updated += 1;
-                }
-            }
         }
         if !feed.topics.is_empty() {
             let mut topic_keep = std::collections::HashSet::new();
@@ -419,6 +470,46 @@ impl Db {
         Ok(delta)
     }
 
+    fn is_alias(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM item_alias WHERE alias=?1)")?
+            .query_row([id], |r| r.get(0))?)
+    }
+
+    /// Fold duplicates and drop rows the new feed no longer shows. Returns how
+    /// many visible rows went away.
+    fn retire_missing(&self, items: &[Item]) -> Result<usize, StoreError> {
+        let before: Vec<String> = {
+            let mut stmt = self.conn.prepare("SELECT id FROM items UNION SELECT alias FROM item_alias")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let aliases = self.fold_items(items)?;
+        let published: std::collections::HashSet<&str> = items.iter().map(|it| it.id.as_str()).collect();
+        let now = now_ms();
+        let mut removed = 0;
+        for id in &before {
+            let listed = published.contains(id.as_str());
+            if !listed || aliases.contains_key(id) {
+                removed += self.conn.execute("DELETE FROM items WHERE id=?1", [id])?;
+            }
+            if !listed {
+                self.conn.execute("INSERT OR IGNORE INTO item_left(id, at) VALUES(?1,?2)", params![id, now])?;
+            }
+        }
+        for id in published {
+            self.conn.prepare_cached("DELETE FROM item_left WHERE id=?1")?.execute([id])?;
+        }
+        let expired = now - LEFT_KEEP_MS;
+        self.conn.execute(
+            "DELETE FROM documents WHERE item_id IN (SELECT id FROM item_left WHERE at<?1)",
+            [expired],
+        )?;
+        self.conn.execute("DELETE FROM item_left WHERE at<?1", [expired])?;
+        Ok(removed)
+    }
+
     pub fn user_version(&self) -> Result<i64, StoreError> {
         Ok(self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
     }
@@ -439,59 +530,7 @@ impl Db {
     }
 
     pub fn replace_feed(&self, feed: &ParsedFeed) -> Result<(), StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
-        if !feed.items.is_empty() || !feed.updated.is_empty() {
-            tx.execute("CREATE TEMP TABLE IF NOT EXISTS keep_items(id TEXT PRIMARY KEY)", [])?;
-            tx.execute("DELETE FROM keep_items", [])?;
-            for it in &feed.items {
-                tx.execute("INSERT OR REPLACE INTO keep_items(id) VALUES(?1)", [&it.id])?;
-                tx.execute(
-                    "INSERT INTO items(id, date, title, author, source, category, takeaway, url, wiki_url, image, image_kind, image_source, poster, kind, scope, access, restricted, themes, tags, topic_ids, search_text, raw_json)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
-                     ON CONFLICT(id) DO UPDATE SET
-                       date=excluded.date, title=excluded.title, author=excluded.author, source=excluded.source,
-                       category=excluded.category, takeaway=excluded.takeaway, url=excluded.url, wiki_url=excluded.wiki_url,
-                       image=excluded.image, image_kind=excluded.image_kind, image_source=excluded.image_source,
-                       poster=excluded.poster, kind=excluded.kind, scope=excluded.scope, access=excluded.access,
-                       restricted=excluded.restricted, themes=excluded.themes, tags=excluded.tags,
-                       topic_ids=excluded.topic_ids, search_text=excluded.search_text, raw_json=excluded.raw_json",
-                    params![
-                        it.id, it.date, it.title, it.author, it.source, it.category, it.takeaway, it.url, it.wiki_url,
-                        it.image, it.image_kind, it.image_source, it.poster, it.kind, it.scope, it.access,
-                        it.restricted as i64,
-                        serde_json::to_string(&it.themes).unwrap_or_else(|_| "[]".into()),
-                        serde_json::to_string(&it.tags).unwrap_or_else(|_| "[]".into()),
-                        serde_json::to_string(&it.topic_ids).unwrap_or_else(|_| "[]".into()),
-                        it.search_blob(),
-                        it.raw,
-                    ],
-                )?;
-            }
-            tx.execute("DELETE FROM items WHERE id NOT IN (SELECT id FROM keep_items)", [])?;
-            tx.execute("DELETE FROM documents WHERE item_id NOT IN (SELECT id FROM keep_items)", [])?;
-        }
-        tx.execute("DELETE FROM topic_items", [])?;
-        tx.execute("DELETE FROM topics", [])?;
-        for (ti, topic) in feed.topics.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO topics(id, title, updated, narrative) VALUES(?1,?2,?3,?4)",
-                params![topic.id, topic.title, topic.updated, topic.narrative],
-            )?;
-            for (pos, item_id) in topic.items.iter().enumerate() {
-                tx.execute(
-                    "INSERT OR REPLACE INTO topic_items(topic_id, item_id, pos) VALUES(?1,?2,?3)",
-                    params![topic.id, item_id, pos as i64 + ti as i64 * 1000],
-                )?;
-            }
-        }
-        if !feed.updated.is_empty() {
-            tx.execute(
-                "INSERT INTO meta(k, v) VALUES('feed_updated', ?1) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                [&feed.updated],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        self.upsert_feed_incremental(feed).map(|_| ())
     }
 
     pub fn article_url(&self, id: &str) -> Result<Option<String>, StoreError> {
@@ -589,11 +628,15 @@ impl Db {
         }
         for topic in &mut out {
             let mut stmt = self.conn.prepare(
-                "SELECT item_id FROM topic_items WHERE topic_id=?1 ORDER BY pos, item_id",
+                "SELECT coalesce(a.id, t.item_id) FROM topic_items t LEFT JOIN item_alias a ON a.alias=t.item_id
+                 WHERE t.topic_id=?1 ORDER BY t.pos, t.item_id",
             )?;
             let ids = stmt.query_map([&topic.id], |r| r.get::<_, String>(0))?;
             for id in ids {
-                topic.items.push(id?);
+                let id = id?;
+                if !topic.items.contains(&id) {
+                    topic.items.push(id);
+                }
             }
         }
         Ok(out)
@@ -634,7 +677,10 @@ impl Db {
                      FROM json_each(i.topic_ids) AS topic JOIN topics t ON t.id = topic.value)
              FROM items i ORDER BY i.date DESC, i.id DESC",
         )?;
-        let mut documents = self.conn.prepare("SELECT body FROM documents WHERE item_id=?1")?;
+        let mut documents = self.conn.prepare(
+            "SELECT body FROM documents
+             WHERE item_id=?1 OR item_id IN (SELECT alias FROM item_alias WHERE id=?1)",
+        )?;
         let mut ids = Vec::new();
         let mut missing = Vec::with_capacity(terms.len());
         let mut rows = items.query([])?;
@@ -682,7 +728,7 @@ impl Db {
             return Ok(delta);
         }
         // Serialize comparison and updates with any foreground article writes.
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self.write()?;
         {
             let mut compare = tx.prepare("SELECT body=?3 FROM documents WHERE item_id=?1 AND tab=?2")?;
             let mut upsert = tx.prepare(
@@ -751,7 +797,7 @@ impl Db {
             return Err(StoreError("bad id".into()));
         }
         let how = crate::model::normalize_how(how);
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write()?;
         tx.execute(
             "INSERT INTO read_state(id, read, at, how, dirty) VALUES(?1,?2,?3,?4,1)
              ON CONFLICT(id) DO UPDATE SET read=excluded.read, at=excluded.at, how=excluded.how, dirty=1",
@@ -789,7 +835,7 @@ impl Db {
     }
 
     pub fn replace_read(&self, map: &HashMap<String, ReadRec>) -> Result<(), StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write()?;
         for (id, rec) in map {
             tx.execute(
                 "INSERT INTO read_state(id, read, at, how, dirty) VALUES(?1,?2,?3,?4,?5)
@@ -825,7 +871,7 @@ impl Db {
         let t = t.clamp(0, 1_000_000);
         let d = d.clamp(0, 1_000_000);
         let payload = crate::model::progress_payload(play_id, t, d).to_string();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write()?;
         tx.execute(
             "INSERT INTO progress(id, t, d, updated_at, dirty) VALUES(?1,?2,?3,?4,1)
              ON CONFLICT(id) DO UPDATE SET t=excluded.t, d=excluded.d, updated_at=excluded.updated_at, dirty=1",
@@ -852,7 +898,9 @@ impl Db {
         Ok(self
             .conn
             .query_row(
-                "SELECT y FROM reader_pos WHERE item_id=?1 AND tab=?2",
+                "SELECT y FROM reader_pos
+                 WHERE (item_id=?1 OR item_id IN (SELECT alias FROM item_alias WHERE id=?1)) AND tab=?2
+                 ORDER BY item_id=?1 DESC, y DESC LIMIT 1",
                 params![item_id, tab],
                 |r| r.get::<_, f64>(0),
             )
@@ -883,7 +931,7 @@ impl Db {
     }
 
     pub fn put_image_indexes(&self, images: &HashMap<String, crate::reader::ImgRef>) -> Result<(), StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write()?;
         for (key, image) in images {
             self.put_image_index(key, image)?;
         }
@@ -933,7 +981,7 @@ impl Db {
     }
 
     pub(crate) fn ack_progress(&self, id: &str, seqs: &[i64], rec: &ProgressRec) -> Result<(), StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write()?;
         for seq in seqs {
             tx.execute("DELETE FROM outbox WHERE seq=?1", [seq])?;
         }
@@ -967,7 +1015,7 @@ impl Db {
         if !valid_read_id(&entity) {
             return Err(StoreError("bad id".into()));
         }
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self.write()?;
         let mut items = self.todo_map()?;
         let err = apply_todo_op(&mut items, op, now_ms());
         if let Some(err) = err {
@@ -1032,7 +1080,7 @@ impl Db {
     pub fn replace_todos(&self, items: &[TodoItem]) -> Result<(), StoreError> {
         // The user may have edited a task while the server snapshot was in flight.
         // Check under the same write lock as the replace, including after a flush.
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self.write()?;
         let pending: bool =
             tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE kind='todo')", [], |row| row.get(0))?;
         if pending {
@@ -1078,7 +1126,7 @@ impl Db {
     }
 
     pub fn ack(&self, seqs: &[i64]) -> Result<(), StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write()?;
         for seq in seqs {
             tx.execute("DELETE FROM outbox WHERE seq=?1", [seq])?;
         }
@@ -1103,7 +1151,7 @@ impl Db {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| StoreError(e.to_string()))?;
         }
-        std::fs::write(&path, bytes).map_err(|e| StoreError(e.to_string()))?;
+        crate::paths::write_atomic(&path, bytes).map_err(StoreError)?;
         self.conn.execute(
             "INSERT INTO images(key, url, bytes, last_access, mime) VALUES(?1,?2,?3,?4,?5)
              ON CONFLICT(key) DO UPDATE SET url=excluded.url, bytes=excluded.bytes, last_access=excluded.last_access, mime=excluded.mime",
@@ -1163,6 +1211,16 @@ impl Db {
         }
         Ok(())
     }
+}
+
+/// Copy a library that may be in use. Copying the database and its WAL file
+/// separately could combine two different moments.
+pub(crate) fn copy_database(from: &Path, to: &Path) -> Result<(), String> {
+    let source = Db::open(from).map_err(|e| e.to_string())?;
+    let temp = to.join("feed.sqlite.copy");
+    let _ = std::fs::remove_file(&temp);
+    source.conn.execute("VACUUM INTO ?1", [temp.to_string_lossy()]).map_err(|e| e.to_string())?;
+    std::fs::rename(&temp, to.join("feed.sqlite")).map_err(|e| e.to_string())
 }
 
 fn sniff(bytes: &[u8]) -> &'static str {
@@ -1274,11 +1332,11 @@ mod tests {
     fn schema_roundtrip_and_chinese_search() {
         let home = tmp();
         let db = Db::open(&home).unwrap();
-        assert_eq!(db.user_version().unwrap(), 5);
+        assert_eq!(db.user_version().unwrap(), SCHEMA_VERSION);
         let feed = parse_feed(include_str!("../fixtures/sample_items.json")).unwrap();
         db.replace_feed(&feed).unwrap();
         let again = Db::open(&home).unwrap();
-        assert_eq!(again.user_version().unwrap(), 5);
+        assert_eq!(again.user_version().unwrap(), SCHEMA_VERSION);
         let items = again.load_items().unwrap();
         assert_eq!(items.len(), 3);
         assert!(items.iter().find(|i| i.id == "a8b2f6f851").unwrap().restricted);
@@ -1401,5 +1459,194 @@ mod tests {
         let todo_ops: Vec<_> = db.outbox().unwrap().into_iter().filter(|r| r.kind == "todo").collect();
         assert_eq!(todo_ops.len(), 2);
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    fn ids(db: &Db) -> Vec<String> {
+        db.load_feed_cards().unwrap().into_iter().map(|item| item.id).collect()
+    }
+
+    const TWICE: &str = r#"{"updated":"1","topics":{"t1":{"title":"专题","items":["copy0001","keep0001","other001"]}},"items":[
+        {"id":"copy0001","date":"2026-12-24","title":"旧标题","type":"post","url":"https://twitter.com/a/status/7"},
+        {"id":"keep0001","date":"2026-12-24","title":"标题","type":"post","url":"https://x.com/a/status/7?s=20","read":["sum","full"]},
+        {"id":"other001","date":"2026-12-23","title":"另一篇","type":"post","url":"https://x.com/a/status/8"}]}"#;
+
+    #[test]
+    fn one_article_under_two_ids_is_listed_once_and_keeps_both_histories() {
+        let home = tmp();
+        let db = Db::open(&home).unwrap();
+        db.set_read("copy0001", true, 100, "manual").unwrap();
+        db.set_reader_pos("copy0001", "full", 360.0).unwrap();
+        db.put_document("copy0001", "full", "副本正文").unwrap();
+        db.put_document("copy0001", "sum", "副本摘要").unwrap();
+        db.put_document("keep0001", "sum", "摘要").unwrap();
+        db.upsert_feed_incremental(&parse_feed(TWICE).unwrap()).unwrap();
+        assert_eq!(ids(&db), ["keep0001", "other001"]);
+        assert_eq!(db.load_aliases().unwrap(), HashMap::from([("copy0001".into(), "keep0001".into())]));
+        assert_eq!(db.load_topics().unwrap()[0].items, ["keep0001", "other001"]);
+
+        // Reads resolve the alias without rewriting anything stored under it.
+        let docs = db.load_documents_for("keep0001").unwrap();
+        assert_eq!(docs[&("keep0001".into(), "sum".into())], "摘要");
+        assert_eq!(docs[&("keep0001".into(), "full".into())], "副本正文");
+        assert_eq!(db.reader_pos("keep0001", "full").unwrap(), Some(360.0));
+        assert_eq!(db.search_ids("副本正文").unwrap(), ["keep0001"]);
+        assert!(db.load_read().unwrap()["copy0001"].read);
+        assert_eq!(db.outbox().unwrap()[0].entity, "copy0001");
+
+        // Repeating the same feed changes nothing. Dropping either id keeps the article.
+        let delta = db.upsert_feed_incremental(&parse_feed(TWICE).unwrap()).unwrap();
+        assert_eq!((delta.added, delta.updated), (0, 0));
+        let mut feed = parse_feed(TWICE).unwrap();
+        feed.items.retain(|item| item.id != "keep0001");
+        db.upsert_feed_incremental(&feed).unwrap();
+        assert_eq!(ids(&db), ["copy0001", "other001"]);
+        assert!(db.load_aliases().unwrap().is_empty());
+        assert!(db.document("copy0001", "full").unwrap().is_some());
+        drop(db);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn upgrading_an_old_library_folds_duplicates_and_preserves_user_state() {
+        let home = tmp();
+        let db = Db::open(&home).unwrap();
+        db.upsert_feed_incremental(&parse_feed(TWICE).unwrap()).unwrap();
+        db.set_read("copy0001", true, 100, "manual").unwrap();
+        db.enqueue_todo(&TodoOp::Add {
+            item: draft_from_item(&Item { id: "copy0001".into(), title: "旧".into(), ..Item::default() }),
+        })
+        .unwrap();
+        db.set_reader_pos("copy0001", "sum", 42.0).unwrap();
+        db.put_document("copy0001", "中文摘要", "旧库正文").unwrap();
+        db.put_document("gone0001", "full", "孤立正文").unwrap();
+        // Rebuild the layout of the previous release, with both rows visible.
+        db.conn
+            .execute_batch(
+                "INSERT INTO items(id,date,title,kind,url,raw_json) VALUES('copy0001','2026-12-24','旧标题','post',
+                   'https://twitter.com/a/status/7',
+                   '{\"id\":\"copy0001\",\"date\":\"2026-12-24\",\"title\":\"旧标题\",\"type\":\"post\",\"url\":\"https://twitter.com/a/status/7\"}');
+                 DROP TABLE item_alias; DROP TABLE item_left; PRAGMA user_version=5;",
+            )
+            .unwrap();
+        drop(db);
+        // Both windows may upgrade at once.
+        let opened: Vec<_> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..4).map(|_| scope.spawn(|| Db::open(&home).map(|db| ids(&db)))).collect();
+            jobs.into_iter().map(|job| job.join().unwrap().unwrap()).collect()
+        });
+        assert!(opened.iter().all(|ids| ids == &["keep0001", "other001"]), "{opened:?}");
+        let db = Db::open(&home).unwrap();
+        assert_eq!(db.user_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(db.load_documents_for("keep0001").unwrap()[&("keep0001".into(), "sum".into())], "旧库正文");
+        assert_eq!(db.reader_pos("keep0001", "sum").unwrap(), Some(42.0));
+        assert!(db.load_read().unwrap()["copy0001"].read);
+        assert_eq!(db.load_todos().unwrap()[0].id, "copy0001");
+        assert_eq!(db.outbox().unwrap().len(), 2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_failed_upgrade_leaves_the_old_library_unchanged() {
+        let home = tmp();
+        let db = Db::open(&home).unwrap();
+        db.set_read("copy0001", true, 100, "manual").unwrap();
+        // The new tables are created before the step that reads the items fails.
+        db.conn
+            .execute_batch(
+                "DROP TABLE item_alias; DROP TABLE item_left; PRAGMA user_version=5;
+                 ALTER TABLE items RENAME TO hidden;",
+            )
+            .unwrap();
+        drop(db);
+        assert!(Db::open(&home).is_err());
+        let conn = Connection::open(home.join("feed.sqlite")).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 5);
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master WHERE name='item_alias'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "no half of the upgrade remains");
+        conn.execute_batch("ALTER TABLE hidden RENAME TO items;").unwrap();
+        drop(conn);
+        assert!(Db::open(&home).unwrap().load_read().unwrap()["copy0001"].read);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn bodies_of_departed_articles_expire_but_others_stay() {
+        let home = tmp();
+        let db = Db::open(&home).unwrap();
+        db.upsert_feed_incremental(&parse_feed(TWICE).unwrap()).unwrap();
+        for id in ["keep0001", "other001", "opinion1"] {
+            db.put_document(id, "web", "正文").unwrap();
+        }
+        let mut feed = parse_feed(TWICE).unwrap();
+        feed.items.retain(|item| item.id != "other001");
+        db.upsert_feed_incremental(&feed).unwrap();
+        assert!(db.document("other001", "web").unwrap().is_some());
+        db.conn.execute("UPDATE item_left SET at=at-?1-1000", [LEFT_KEEP_MS]).unwrap();
+        db.upsert_feed_incremental(&feed).unwrap();
+        assert!(db.document("other001", "web").unwrap().is_none());
+        for id in ["keep0001", "opinion1"] {
+            assert!(db.document(id, "web").unwrap().is_some(), "{id}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    fn revision(rev: usize) -> ParsedFeed {
+        let items: Vec<_> = (0..400)
+            .map(|i| serde_json::json!({"id":format!("item{i:04}"),"title":format!("{i}"),"category":rev.to_string()}))
+            .collect();
+        crate::model::parse_feed_value(&serde_json::json!({"updated":rev.to_string(),"items":items})).unwrap()
+    }
+
+    /// Not a test by itself: the next one runs it in a process that gets killed.
+    #[test]
+    fn crash_writer() {
+        let Some(home) = std::env::var_os("DF_CRASH_HOME") else { return };
+        let db = Db::open(Path::new(&home)).unwrap();
+        for rev in 1.. {
+            db.upsert_feed_incremental(&revision(rev)).unwrap();
+            db.set_read("item0000", rev % 2 == 0, rev as i64, "manual").unwrap();
+        }
+    }
+
+    #[test]
+    fn killing_the_process_during_writes_never_leaves_a_mixed_library() {
+        for round in 0..4 {
+            let home = tmp();
+            Db::open(&home).unwrap().upsert_feed_incremental(&revision(0)).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "store::tests::crash_writer"])
+                .env("DF_CRASH_HOME", &home)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let moved = |db: &Db| db.meta("feed_updated").unwrap().is_some_and(|rev| rev != "0");
+            let deadline = now_ms() + 20_000;
+            while !moved(&Db::open(&home).unwrap()) && now_ms() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(17 * round));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let db = Db::open(&home).unwrap();
+            assert!(moved(&db), "the writer never started");
+            let check: String = db.conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+            assert_eq!(check, "ok");
+            let rev = db.meta("feed_updated").unwrap().unwrap();
+            let cards = db.load_feed_cards().unwrap();
+            assert_eq!(cards.len(), 400);
+            assert!(cards.iter().all(|item| item.category == rev), "items from two revisions");
+            // Local state and its upload are written together or not at all.
+            for (id, rec) in db.load_read().unwrap() {
+                let row = db.outbox().unwrap().into_iter().find(|row| row.entity == id).unwrap();
+                assert_eq!(read_op_from_payload(&row.payload).unwrap().at, rec.at);
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(home);
+        }
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod creator;
+pub mod dedupe;
 pub mod demo;
 pub mod html;
 pub mod keys;

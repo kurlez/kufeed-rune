@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::paths::{now_ms, restrict_file};
+use crate::paths::now_ms;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Cookie {
@@ -134,9 +134,7 @@ impl CookieJar {
             crate::paths::restrict_dir(parent);
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, text).map_err(|e| e.to_string())?;
-        restrict_file(path);
-        Ok(())
+        crate::paths::write_private(path, text.as_bytes())
     }
 
     pub fn load(path: &Path) -> Self {
