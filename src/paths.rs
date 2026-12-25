@@ -147,12 +147,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let name = path.file_name().ok_or("文件路径无效")?.to_string_lossy();
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_file_name(format!(".{name}.{}-{seq}.tmp", std::process::id()));
-    std::fs::write(&temp, bytes)
+    let written = std::fs::write(&temp, bytes);
+    let _guard = FILES.write().unwrap_or_else(|p| p.into_inner());
+    written
         .and_then(|()| {
             // Unix permissions follow the renamed file, so set them first.
             #[cfg(unix)]
             restrict_file(&temp);
-            std::fs::rename(&temp, path)
+            replace_file(&temp, path)
         })
         .or_else(|_| {
             // Windows can refuse to replace a file that another program holds
@@ -161,6 +163,30 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
             std::fs::write(path, bytes)
         })
         .map_err(|e| e.to_string())
+}
+
+// Windows refuses to replace a file while someone reads it. The app's own
+// readers and writers of replaceable files take turns through this lock.
+static FILES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Read a file that `write_atomic` may replace at any time.
+pub fn read_whole(path: &Path) -> std::io::Result<Vec<u8>> {
+    let _guard = FILES.read().unwrap_or_else(|p| p.into_inner());
+    std::fs::read(path)
+}
+
+// Another program, such as a virus scanner, can also hold the file briefly.
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = if cfg!(windows) { 20 } else { 0 };
+    loop {
+        match std::fs::rename(from, to) {
+            Err(err) if tries > 0 && err.kind() == std::io::ErrorKind::PermissionDenied => {
+                tries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Like `write_atomic`, for a file that only this user may read.
@@ -558,7 +584,7 @@ mod tests {
         std::thread::scope(|scope| {
             let writer = scope.spawn(|| (0..60).for_each(|n| write_atomic(&path, &body(n % 20)).unwrap()));
             while !writer.is_finished() {
-                let Ok(bytes) = std::fs::read(&path) else { continue };
+                let Ok(bytes) = read_whole(&path) else { continue };
                 assert!(bytes.len() == 200_000 && bytes.iter().all(|b| *b == bytes[0]));
             }
         });

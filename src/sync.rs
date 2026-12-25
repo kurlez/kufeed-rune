@@ -777,7 +777,7 @@ fn cache_write(db: &Db, name: &str, bytes: &[u8]) {
 }
 
 fn cache_read(db: &Db, name: &str) -> Option<Vec<u8>> {
-    std::fs::read(reader_cache_dir(db).join(name)).ok()
+    crate::paths::read_whole(&reader_cache_dir(db).join(name)).ok()
 }
 
 mod loading;
