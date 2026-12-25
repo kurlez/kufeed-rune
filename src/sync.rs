@@ -37,9 +37,14 @@ struct Download {
     meta: Option<SyncMeta>,
 }
 
-fn download(client: &mut Client, endpoint: &str, prev: SyncMeta) -> Result<Download, String> {
-    let resp =
-        client.call_conditional("GET", endpoint, None, &prev.etag, &prev.last_modified).map_err(|e| e.to_string())?;
+fn download(client: &mut Client, db: Option<&Db>, endpoint: &str, prev: SyncMeta) -> Result<Download, String> {
+    let request = |client: &mut Client| {
+        client.call_conditional("GET", endpoint, None, &prev.etag, &prev.last_modified).map_err(|e| e.to_string())
+    };
+    let mut resp = request(client)?;
+    if resp.status == 401 && db.is_some_and(|db| renew_session(client, db)) {
+        resp = request(client)?;
+    }
     if resp.status >= 400 {
         return Err(format!("{endpoint} 返回 {}", resp.status));
     }
@@ -126,7 +131,7 @@ pub fn login(client: &mut Client, username: &str, password: &str) -> Result<Acco
     }
     let session = match account_from_me(&resp.body)? {
         Some(account) => check_account(client, Some(account)),
-        None => checked_session(client)?,
+        None => checked_session(client, None)?,
     };
     match session {
         Session::Active(account) => Ok(account),
@@ -140,16 +145,80 @@ pub fn logout(client: &mut Client) {
 }
 
 pub fn restore_session(client: &mut Client) -> Result<Option<Account>, String> {
-    match checked_session(client)? {
+    match checked_session(client, None)? {
         Session::Active(account) => Ok(Some(account)),
         Session::Unauthorized(_) => Ok(None),
     }
 }
 
-fn checked_session(client: &mut Client) -> Result<Session, String> {
+pub(crate) fn session_path(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("session.cookies.json")
+}
+
+/// Renew an expired session and save it at once. Refresh tokens may work only
+/// once, so workers sharing a library must share the result as well.
+fn renew_session(client: &mut Client, db: &Db) -> bool {
+    let lock = loading::resource_lock(db, "session");
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let path = session_path(&db.home);
+    // Signing out removes the file. Never bring that session back.
+    if !path.exists() {
+        return false;
+    }
+    let saved = crate::api::CookieJar::load(&path);
+    if !saved.is_empty() && saved != client.jar {
+        client.jar = saved;
+        return true;
+    }
+    let result = client.call("POST", "/api/auth?op=refresh", Some(b"{}"));
+    if !result.is_ok_and(|resp| (200..300).contains(&resp.status)) || !path.exists() {
+        return false;
+    }
+    client.jar.save(&path).is_ok()
+}
+
+/// The same renewal for a sync, which also needs the account and must tell a
+/// rejected session from a network failure.
+fn renew_account(client: &mut Client, db: &Db) -> Result<Option<Account>, String> {
+    let lock = loading::resource_lock(db, "session");
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let path = session_path(&db.home);
+    let saved = crate::api::CookieJar::load(&path);
+    if !saved.is_empty() && saved != client.jar {
+        let old = std::mem::replace(&mut client.jar, saved);
+        match me(client) {
+            Ok(Some(account)) => return Ok(Some(account)),
+            Ok(None) => {}
+            Err(err) => {
+                client.jar = old;
+                return Err(err.to_string());
+            }
+        }
+    }
+    let account = refresh_then_me(client)?;
+    if account.is_some() && path.exists() {
+        client.jar.save(&path)?;
+    }
+    Ok(account)
+}
+
+/// A reader request that renews the session once if it expired since the last
+/// sync. Otherwise articles stay unavailable until the next sync.
+fn get_renewing(client: &mut Client, db: &Db, path: &str) -> Result<RawResp, String> {
+    let resp = client.call("GET", path, None).map_err(|e| e.to_string())?;
+    if resp.status == 401 && renew_session(client, db) {
+        return client.call("GET", path, None).map_err(|e| e.to_string());
+    }
+    Ok(resp)
+}
+
+fn checked_session(client: &mut Client, db: Option<&Db>) -> Result<Session, String> {
     let account = match me(client) {
         Ok(Some(account)) => Some(account),
-        Ok(None) => refresh_then_me(client)?,
+        Ok(None) => match db {
+            Some(db) => renew_account(client, db)?,
+            None => refresh_then_me(client)?,
+        },
         Err(ApiError::Status { code: 403, .. }) => None,
         Err(e) => return Err(e.to_string()),
     };
@@ -196,7 +265,7 @@ pub fn sync_all_with_feed(
     do_precache: bool,
     on_feed: impl FnOnce(&Db),
 ) -> SyncOutcome {
-    let account = match checked_session(client) {
+    let account = match checked_session(client, Some(db)) {
         Ok(Session::Active(account)) => account,
         Ok(Session::Unauthorized(message)) => {
             return SyncOutcome {
@@ -314,15 +383,20 @@ fn sync_feed_and_state(
         let jobs = secondary.map(|(path, save)| {
             let mut worker = client.clone();
             let prev = db.sync_meta(path).ok().flatten().unwrap_or_default();
-            let job = scope.spawn(move || download(&mut worker, path, prev));
+            let job = scope.spawn(move || download(&mut worker, None, path, prev));
             (path, save, job)
         });
 
         // Persist and publish the primary feed before waiting on optional data.
         let path = "/api/feed?f=items";
         let prev = db.sync_meta(path).ok().flatten().unwrap_or_default();
-        let feed = download(client, path, prev)?;
-        save_metadata(db, stats, path, feed, pull_feed)?;
+        let feed = download(client, Some(db), path, prev)?;
+        let changed = !feed.unchanged;
+        if let Err(err) = save_metadata(db, stats, path, feed, pull_feed) {
+            // A bad feed must not hold back the user's own changes.
+            let _ = flush_outbox(client, db);
+            return Err(err);
+        }
 
         // Begin resolving reading versions as soon as the feed is usable.
         // Never wait on optional topics, search and people before doing so.
@@ -335,7 +409,8 @@ fn sync_feed_and_state(
             }
             changes
         });
-        if stats.added + stats.updated > 0 {
+        // Also after removals and merges, which add or update nothing.
+        if changed {
             on_feed(db);
         }
 
@@ -360,8 +435,8 @@ fn sync_feed_and_state(
 
 fn pull_feed(db: &Db, body: &str, stats: &mut SyncStats) -> Result<(), String> {
     let feed = parse_feed(body)?;
-    if feed.items.is_empty() && feed.updated.is_empty() && feed.topics.is_empty() {
-        return Err("信息流是空的".into());
+    if feed.items.is_empty() {
+        return Err("服务器返回的推荐列表是空的".into());
     }
     let delta = db.upsert_feed_incremental(&feed).map_err(|e| e.to_string())?;
     stats.added += delta.added;
@@ -384,6 +459,7 @@ fn pull_topics(db: &Db, body: &str, stats: &mut SyncStats) -> Result<(), String>
 }
 
 pub fn pull_creator(client: &mut Client, db: &Db) -> Result<crate::creator::CreatorState, String> {
+    let edits = db.creator_edits().map_err(|e| e.to_string())?;
     let resp = client
         .call("GET", "/api/state?p=creator", None)
         .map_err(|e| e.to_string())?;
@@ -394,10 +470,10 @@ pub fn pull_creator(client: &mut Client, db: &Db) -> Result<crate::creator::Crea
     if resp.status >= 400 {
         return Err(format!("创作状态返回 {}", resp.status));
     }
-    let state = crate::creator::parse_creator_state(&resp.body)?;
-    db.set_meta("creator_state", &resp.body).map_err(|e| e.to_string())?;
+    crate::creator::parse_creator_state(&resp.body)?;
+    let saved = db.save_creator_snapshot(&resp.body, edits).map_err(|e| e.to_string())?;
     let _ = db.set_meta("creator_forbidden", "0");
-    Ok(state)
+    crate::creator::parse_creator_state(&saved)
 }
 
 pub fn post_creator(client: &mut Client, db: &Db, body: &serde_json::Value) -> Result<crate::creator::CreatorState, String> {
@@ -420,7 +496,7 @@ pub fn post_creator(client: &mut Client, db: &Db, body: &serde_json::Value) -> R
         "tasks": value.get("tasks").cloned().unwrap_or(serde_json::json!([])),
         "webhookConfigured": value.get("webhookConfigured").and_then(|v| v.as_bool()).unwrap_or(false),
     });
-    db.set_meta("creator_state", &cached.to_string()).map_err(|e| e.to_string())?;
+    db.save_creator_edit(&cached.to_string()).map_err(|e| e.to_string())?;
     Ok(state)
 }
 
@@ -431,7 +507,7 @@ pub fn pull_people(client: &mut Client, db: &Db) -> Result<(), String> {
 fn pull_people_stats(client: &mut Client, db: &Db, stats: &mut SyncStats) -> Result<(), String> {
     let path = "/people.json";
     let prev = db.sync_meta(path).ok().flatten().unwrap_or_default();
-    let result = download(client, path, prev)?;
+    let result = download(client, Some(db), path, prev)?;
     save_metadata(db, stats, path, result, save_people)
 }
 
@@ -544,11 +620,10 @@ fn reconcile_progress(db: &Db, server: &HashMap<String, ProgressRec>) -> Result<
 
 pub fn flush_outbox(client: &mut Client, db: &Db) -> Result<usize, String> {
     let rows = db.outbox().map_err(|e| e.to_string())?;
-    let mut flushed = 0;
-    flushed += flush_reads(client, db, &rows)?;
-    flushed += flush_progress(client, db, &rows)?;
-    flushed += flush_todos(client, db, &rows)?;
-    Ok(flushed)
+    // Try every queue, so one the server rejects cannot hold back the others.
+    let results =
+        [flush_reads(client, db, &rows), flush_progress(client, db, &rows), flush_todos(client, db, &rows)];
+    results.into_iter().sum()
 }
 
 fn check_write_response(resp: &RawResp, kind: &str) -> Result<(), String> {
@@ -698,7 +773,7 @@ fn reader_cache_dir(db: &Db) -> std::path::PathBuf {
 fn cache_write(db: &Db, name: &str, bytes: &[u8]) {
     let dir = reader_cache_dir(db);
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join(name), bytes);
+    let _ = crate::paths::write_atomic(&dir.join(name), bytes);
 }
 
 fn cache_read(db: &Db, name: &str) -> Option<Vec<u8>> {
@@ -708,6 +783,8 @@ fn cache_read(db: &Db, name: &str) -> Option<Vec<u8>> {
 mod loading;
 #[cfg(test)]
 mod loading_tests;
+#[cfg(test)]
+mod recovery_tests;
 use loading::ReaderBatch;
 pub(crate) use loading::warm_articles;
 
@@ -733,14 +810,18 @@ fn reader_key(client: &mut Client, db: &Db, force: bool, scope: &str) -> Result<
         }
     }
     loading::with_retry_delay(db, scope, "reader-key", force, || {
-        let resp = client.call("GET", "/api/auth?op=readerkey", None).map_err(|e| e.to_string())?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format!("无法读取阅读密钥（{}）", resp.status));
-        }
-        let key = crate::reader::parse_readerkey(&resp.body).ok_or_else(|| "阅读密钥为空".to_string())?;
-        let _ = db.set_meta("reader_key", &key);
-        Ok(key)
+        download_reader_key(client, db)
     })
+}
+
+fn download_reader_key(client: &mut Client, db: &Db) -> Result<String, String> {
+    let resp = get_renewing(client, db, "/api/auth?op=readerkey")?;
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("无法读取阅读密钥（{}）", resp.status));
+    }
+    let key = crate::reader::parse_readerkey(&resp.body).ok_or_else(|| "阅读密钥为空".to_string())?;
+    let _ = db.set_meta("reader_key", &key);
+    Ok(key)
 }
 
 fn shard_contains(data: &serde_json::Value, id: &str, item: &crate::reader::PubItem) -> bool {
@@ -789,11 +870,18 @@ fn load_gated_shard(
     }
     loading::with_retry_delay(db, retry_scope, &format!("shard:{shard}"), force, || {
         let path = format!("/read/g{shard}.bin");
-        let resp = client.call("GET", &path, None).map_err(|e| e.to_string())?;
+        let resp = get_renewing(client, db, &path)?;
         if !(200..300).contains(&resp.status) {
             return Err(format!("无法下载全文分片（{}）", resp.status));
         }
-        let plain = crate::reader::decrypt_shard(&resp.bytes, &key)?;
+        let plain = crate::reader::decrypt_shard(&resp.bytes, &key).or_else(|err| {
+            // The server may have rotated the key. Keep the old one unless the
+            // server supplies a different key.
+            match download_reader_key(client, db) {
+                Ok(next) if next != key => crate::reader::decrypt_shard(&resp.bytes, &next),
+                _ => Err(err),
+            }
+        })?;
         let data: serde_json::Value = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
         if !shard_contains(&data, id, item) {
             // The published shard can lag the catalog. Keep the previous good
@@ -948,7 +1036,7 @@ pub(crate) fn precache_until(
 }
 
 pub fn fetch_external_article(client: &mut Client, db: &Db, id: &str, url: &str, image_max: u64) -> Result<(), String> {
-    if db.document(id, "web").ok().flatten().is_some() || db.document(id, "full").ok().flatten().is_some() {
+    if db.document(id, "web").ok().flatten().is_some_and(|body| !body.trim().is_empty()) {
         return Ok(());
     }
     let resp = client.call("GET", url, None).map_err(|e| e.to_string())?;

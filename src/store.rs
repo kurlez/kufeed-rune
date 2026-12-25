@@ -529,6 +529,33 @@ impl Db {
         Ok(())
     }
 
+    /// Number of creator edits saved so far. A snapshot requested before one
+    /// must not replace its result.
+    pub fn creator_edits(&self) -> Result<u64, StoreError> {
+        Ok(self.meta("creator_edits")?.and_then(|n| n.parse().ok()).unwrap_or(0))
+    }
+
+    pub fn save_creator_edit(&self, state: &str) -> Result<(), StoreError> {
+        let tx = self.write()?;
+        self.set_meta("creator_state", state)?;
+        self.set_meta("creator_edits", &(self.creator_edits()? + 1).to_string())?;
+        Ok(tx.commit()?)
+    }
+
+    /// Save a downloaded snapshot unless an edit finished after `edits` was
+    /// read. Returns the state that is now stored.
+    pub fn save_creator_snapshot(&self, state: &str, edits: u64) -> Result<String, StoreError> {
+        let tx = self.write()?;
+        if self.creator_edits()? != edits {
+            if let Some(latest) = self.meta("creator_state")? {
+                return Ok(latest);
+            }
+        }
+        self.set_meta("creator_state", state)?;
+        tx.commit()?;
+        Ok(state.to_owned())
+    }
+
     pub fn replace_feed(&self, feed: &ParsedFeed) -> Result<(), StoreError> {
         self.upsert_feed_incremental(feed).map(|_| ())
     }

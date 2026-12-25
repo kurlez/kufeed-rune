@@ -33,8 +33,30 @@ struct FailedLoad {
     home: std::path::PathBuf,
     scope: String,
     name: String,
-    time: Instant,
+    until: Instant,
     error: String,
+}
+
+static FAILED: Mutex<VecDeque<FailedLoad>> = Mutex::new(VecDeque::new());
+
+fn recent_failure(db: &Db, scope: &str, name: &str, forget: bool) -> Option<String> {
+    let mut failed = FAILED.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+    let matches = |f: &FailedLoad| f.home == db.home && f.scope == scope && f.name == name;
+    failed.retain(|f| f.until > now && !(forget && matches(f)));
+    failed.iter().find(|f| matches(f)).map(|f| f.error.clone())
+}
+
+fn delay_retry(db: &Db, scope: &str, name: &str, delay: Duration, error: &str) {
+    let mut failed = FAILED.lock().unwrap_or_else(|p| p.into_inner());
+    failed.push_front(FailedLoad {
+        home: db.home.clone(),
+        scope: scope.into(),
+        name: name.into(),
+        until: Instant::now() + delay,
+        error: error.into(),
+    });
+    failed.truncate(2048);
 }
 
 pub(super) fn with_retry_delay<T>(
@@ -44,31 +66,19 @@ pub(super) fn with_retry_delay<T>(
     force: bool,
     load: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    static FAILED: Mutex<VecDeque<FailedLoad>> = Mutex::new(VecDeque::new());
-    let matches = |f: &FailedLoad| f.home == db.home && f.scope == scope && f.name == name;
-    {
-        let mut failed = FAILED.lock().unwrap_or_else(|p| p.into_inner());
-        failed.retain(|f| f.time.elapsed() < Duration::from_secs(10));
-        if force {
-            failed.retain(|f| !matches(f));
-        } else if let Some(f) = failed.iter().find(|f| matches(f)) {
-            return Err(f.error.clone());
-        }
+    if let Some(error) = recent_failure(db, scope, name, force) {
+        return Err(error);
     }
     let result = load();
     if let Err(error) = &result {
-        let mut failed = FAILED.lock().unwrap_or_else(|p| p.into_inner());
-        failed.push_front(FailedLoad {
-            home: db.home.clone(),
-            scope: scope.into(),
-            name: name.into(),
-            time: Instant::now(),
-            error: error.clone(),
-        });
-        failed.truncate(128);
+        delay_retry(db, scope, name, Duration::from_secs(10), error);
     }
     result
 }
+
+// The server answered but does not have an advertised version yet. Asking on
+// every open cannot help before the next publish, which changes the revision.
+const LACKING_DELAY: Duration = Duration::from_secs(10 * 60);
 
 struct CachedCatalog {
     home: std::path::PathBuf,
@@ -163,7 +173,7 @@ fn download_catalog(
             resp,
             unchanged,
             meta,
-        } = match download(client, path, prev) {
+        } = match download(client, Some(db), path, prev) {
             Ok(result) => result,
             Err(err) => {
                 last_err = err;
@@ -263,16 +273,16 @@ fn needs_body(item: Option<&PubItem>, docs: &Documents) -> bool {
     })
 }
 
+fn retry_scope(client: &Client, db: &Db, role: &str) -> String {
+    let revision = db.meta("catalog_revision").ok().flatten().unwrap_or_default();
+    format!("{}\n{revision}", catalog_scope(client, db, role))
+}
+
 impl ReaderBatch {
     pub(super) fn new(client: &mut Client, db: &Db, force: bool) -> Self {
         let role = reader_role(client, db, force);
         let index = catalog(client, db, &role, &mut SyncStats::default(), force).ok();
-        let revision = db
-            .meta("catalog_revision")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let retry_scope = format!("{}\n{revision}", catalog_scope(client, db, &role));
+        let retry_scope = retry_scope(client, db, &role);
         Self {
             role,
             retry_scope,
@@ -326,7 +336,7 @@ impl ReaderBatch {
             "/api/fulltext?id={}",
             url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
         );
-        let resp = client.call("GET", &path, None).map_err(|e| e.to_string())?;
+        let resp = get_renewing(client, db, &path)?;
         if !(200..300).contains(&resp.status) {
             return Err(format!("正文返回 {}", resp.status));
         }
@@ -366,6 +376,24 @@ impl ReaderBatch {
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         let load = || db.load_documents_for(id).map_err(|e| e.to_string());
         let mut docs = load()?;
+        // The feed can list an article before the cached catalog knows it.
+        // Only an open waits for this, and only once per catalog revision.
+        let known = |batch: &Self| batch.index.as_ref().is_some_and(|p| p.items.contains_key(id));
+        let missing = format!("catalog:{id}");
+        if self.allow_source
+            && !force
+            && self.index.is_some()
+            && !known(self)
+            && recent_failure(db, &self.retry_scope, &missing, false).is_none()
+        {
+            if let Ok(index) = catalog(client, db, &self.role, &mut SyncStats::default(), true) {
+                self.index = Some(index);
+                self.retry_scope = retry_scope(client, db, &self.role);
+            }
+            if !known(self) {
+                delay_retry(db, &self.retry_scope, &missing, LACKING_DELAY, "");
+            }
+        }
         let entry = self.index.as_ref().and_then(|p| p.items.get(id));
         if !has(&docs, "sum") {
             if let Some(sum) = entry.and_then(|it| it.sum.as_ref()) {
@@ -376,8 +404,11 @@ impl ReaderBatch {
         }
         let readable = |docs: &Documents| ["sum", "full", "web"].iter().any(|tab| has(docs, tab));
         let mut result = Ok(());
-        if force || !readable(&docs) || needs_body(entry, &docs) {
-            let scope = self.retry_scope.clone();
+        let scope = self.retry_scope.clone();
+        let lacking = format!("lacking:{id}");
+        let wanted = !readable(&docs)
+            || needs_body(entry, &docs) && recent_failure(db, &scope, &lacking, false).is_none();
+        if force || wanted {
             result = with_retry_delay(db, &scope, &format!("article:{id}"), force, || {
                 self.load_body(client, db, id, force)?;
                 docs = load()?;
@@ -385,7 +416,7 @@ impl ReaderBatch {
                     return Err("没有可缓存的阅读版".into());
                 }
                 if needs_body(self.index.as_ref().and_then(|p| p.items.get(id)), &docs) {
-                    return Err("阅读版暂未包含所需正文".into());
+                    delay_retry(db, &scope, &lacking, LACKING_DELAY, "");
                 }
                 Ok(())
             });

@@ -43,7 +43,7 @@ use crate::paths::{
     write_bootstrap_cache_dir, DEFAULT_IMAGE_MAX, DEFAULT_PRECACHE, DEFAULT_SERVER, MIRROR_SERVER,
 };
 use crate::store::{draft_from_item, Db};
-use crate::sync;
+use crate::sync::{self, session_path as cookie_path};
 
 static MD_IMAGES: OnceLock<Mutex<HashMap<String, Image>>> = OnceLock::new();
 
@@ -345,10 +345,6 @@ fn load_preferences(s: &mut AppState, db: &Db) {
     s.auto_precache = db.meta("auto_precache").ok().flatten().as_deref() != Some("0");
     s.image_max = db.meta("image_max").ok().flatten().and_then(|n| n.parse().ok()).unwrap_or(DEFAULT_IMAGE_MAX);
     s.image_max_edit = TextEdit::new((s.image_max / (1024 * 1024)).max(1).to_string());
-}
-
-fn cookie_path(home: &std::path::Path) -> PathBuf {
-    home.join("session.cookies.json")
 }
 
 fn load_demo(s: &mut AppState) {
@@ -3671,6 +3667,7 @@ fn start_sync_for(s: &mut AppState, manual: bool, login: Option<crate::model::Ac
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
         let outcome = (|| {
+            let before = jar.clone();
             let mut client = Client::new(server.clone(), jar).map_err(|e| e.to_string())?;
             let db = Db::open(&home).map_err(|e| e.to_string())?;
             let updated = handle.clone();
@@ -3696,7 +3693,7 @@ fn start_sync_for(s: &mut AppState, manual: bool, login: Option<crate::model::Ac
                 sync::sync_all_with_feed(&mut client, &db, precache_n, image_max, false, on_feed)
             };
             let pending = db.has_pending().unwrap_or(false);
-            Ok::<_, String>((outcome, client.jar, pending))
+            Ok::<_, String>((outcome, before, client.jar, pending))
         })();
         handle.update(move |s, _| {
             if s.session_id != session || !s.signed_in || s.home != home || s.server != server {
@@ -3704,12 +3701,13 @@ fn start_sync_for(s: &mut AppState, manual: bool, login: Option<crate::model::Ac
             }
             s.syncing = false;
             s.last_sync_try = now_ms();
-            let outcome = outcome.map(|(out, jar, pending)| {
+            let outcome = outcome.map(|(out, before, jar, pending)| {
                 if pending && s.jobs.upload_after.is_none() {
                     s.jobs.upload_after = Some(now_ms() + 30_000);
                 }
                 let path = cookie_path(&home);
-                if jar != CookieJar::load(&path) {
+                // A reader request may have renewed the session meanwhile.
+                if jar != before && CookieJar::load(&path) == before {
                     let _ = jar.save(&path);
                 }
                 out
@@ -4395,6 +4393,17 @@ fn dispatch(s: &mut AppState, command: Command, tx: &mut Tx) -> bool {
         Command::CopyLink => {
             let url = article_url(s, &action_id(s));
             copy_article_url(s, &url);
+            true
+        }
+        Command::LineScroll(n) => {
+            if s.page != Page::Reader || s.scroll_d <= 0.0 {
+                return false;
+            }
+            s.restore_y = None;
+            // Record the target now. Key repeats can arrive before the next
+            // frame reports the new offset.
+            s.scroll_y = (s.scroll_y + READER_LINE_STEP * n as f32).clamp(0.0, s.scroll_d);
+            tx.scroll_to_instant("reader-scroll", 0.0, s.scroll_y);
             true
         }
         Command::PageScroll(_) | Command::ArticleStart | Command::ArticleEnd => {
