@@ -3,3 +3,7 @@ git-fetch-with-cli = true
 
 [build]
 jobs = 2
+
+# The portable zip must start on machines without the VC++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

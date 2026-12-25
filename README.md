@@ -88,4 +88,13 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 packaging/windows-installer.ps1
 ```
 
+Linux 上可用 [cargo-xwin](https://github.com/rust-cross/cargo-xwin) 交叉编译测试版，需要 `clang`、`lld` 和 `llvm`。
+
+```sh
+rustup target add x86_64-pc-windows-msvc
+cargo xwin build --locked --profile dev-win --target x86_64-pc-windows-msvc
+```
+
+MSVC 构建静态链接 C 运行库，目标电脑无需安装 VC++ 运行库。
+
 [windows.yml](.github/workflows/windows.yml) 支持向 main 推送、提交拉取请求和手动运行。[release.yml](.github/workflows/release.yml) 覆盖 macOS 与 Windows 打包及 Linux 测试。
