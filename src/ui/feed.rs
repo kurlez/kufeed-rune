@@ -133,19 +133,13 @@ fn header(s: &AppState, k: &Kit) -> El {
                     .width(None)
                     .on_edit(|s: &mut AppState| &mut s.search)
                     .on_change(|s: &mut AppState, tx| {
-                        if s.page == Page::Reader {
-                            persist_progress(s);
-                            s.reading.cancel();
-                        }
+                        reading::park_reader(s);
                         s.page = Page::Feed;
                         search_changed(s);
                         tx.scroll_to_instant("feed-scroll", 0.0, 0.0);
                     })
                     .on_submit(|s: &mut AppState, tx| {
-                        if s.page == Page::Reader {
-                            persist_progress(s);
-                            s.reading.cancel();
-                        }
+                        reading::park_reader(s);
                         s.page = Page::Feed;
                         ensure_selection(s);
                         tx.blur();
@@ -186,6 +180,18 @@ fn header(s: &AppState, k: &Kit) -> El {
                 ),
         )
         .child(row().w(0.0).grow(1.0).items_center().child(search))
+        .child(if s.reader_parked && s.page != Page::Reader {
+            Button::new("继续阅读")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .shortcut("U")
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    reading::resume_reader(s, tx);
+                })
+                .build(k)
+        } else {
+            el().w(0.0)
+        })
         .child(
             row().gap(6.0).items_center().child(status_dot(s, k)).child(
                 text(link_label(s))
@@ -222,8 +228,7 @@ fn header(s: &AppState, k: &Kit) -> El {
 
 fn go(s: &mut AppState, page: Page, kind: &str) {
     if s.page == Page::Reader {
-        persist_progress(s);
-        s.reading.cancel();
+        reading::park_reader(s);
     }
     s.page = page;
     s.shortcuts_open = false;
@@ -805,7 +810,10 @@ fn card(s: &AppState, k: &Kit, id: &str) -> El {
     if s.demo || item.media_path().is_some() {
         main = main.child(poster_el(s, item, k, 118.0, 80.0));
     }
-    let badge = if item.comment_count() > 0 {
+    let creator = creator_mark(s, id);
+    let badge = if let Some(mark) = creator {
+        format!("创作 · {mark}")
+    } else if item.comment_count() > 0 {
         format!("评论精选 {}", item.comment_count())
     } else if item.hn_points > 0 {
         format!("▲ {} · {} 评", item.hn_points, item.hn_comments)
@@ -814,12 +822,24 @@ fn card(s: &AppState, k: &Kit, id: &str) -> El {
     };
     let mark_id = id.to_owned();
     let bookmark_id = mark_id.clone();
+    let compose_id = mark_id.clone();
     let save_label = if saved { "取消收藏" } else { "收藏" };
+    let badge_el = if creator.is_some() && can_create(s) {
+        text(badge)
+            .font(meta_style())
+            .color(k.c.text_accent)
+            .py(4.0)
+            .px(2.0)
+            .hover_fill(k.c.hover)
+            .on_press(move |s: &mut AppState| open_composer_for(s, &compose_id))
+    } else {
+        text(badge).font(meta_style()).color(k.c.text_muted)
+    };
     let mut actions = row()
         .w_full()
         .gap(6.0)
         .items_center()
-        .child(text(badge).font(meta_style()).color(k.c.text_muted))
+        .child(badge_el)
         .child(el().grow(1.0))
         .child(
             text(if read { "标为未读" } else { "标为已读" })

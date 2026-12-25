@@ -29,6 +29,12 @@ pub enum Command {
     ToggleTheme,
     ToggleShortcuts,
     CopyLink,
+    /// Switch between the translation and the original inside one version.
+    Language,
+    /// Open the composer for the article being read.
+    Compose,
+    /// Return to the parked article.
+    Resume,
     Escape,
 }
 
@@ -114,6 +120,9 @@ fn text_command(text: &str, shift: bool, in_reader: bool) -> Option<Command> {
         "r" | "R" => Some(Command::Sync),
         "d" | "D" => Some(Command::ToggleTheme),
         "c" | "C" => Some(Command::CopyLink),
+        "t" | "T" if in_reader => Some(Command::Language),
+        "e" | "E" if in_reader => Some(Command::Compose),
+        "u" | "U" if !in_reader => Some(Command::Resume),
         "1" => Some(Command::View(1)),
         "2" => Some(Command::View(2)),
         "3" => Some(Command::View(3)),
@@ -131,6 +140,7 @@ pub const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("K / ↑", "同栏向上，专题内逐篇移动"),
             ("← / →", "推荐页切换到同行的左栏或右栏"),
             ("Enter / O / L", "打开选中项"),
+            ("U", "回到刚才读到的位置"),
         ],
     ),
     (
@@ -141,6 +151,8 @@ pub const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("J / K", "在本篇内向下或向上滚动"),
             ("Tab / →", "切换到下一个阅读版本"),
             ("← / Backspace", "上一个版本，在首个版本时返回"),
+            ("T", "在同一版本的中文译文与原文之间切换"),
+            ("E", "记下这篇的创作角度，不离开阅读"),
             ("空格 / Shift+空格", "向下或向上翻一页"),
             ("g / G", "跳到文章开头或结尾"),
             ("Esc", "返回原列表"),
@@ -208,6 +220,12 @@ mod tests {
         assert_eq!(command_for(&text("r"), none, false, false), Some(Command::Sync));
         assert_eq!(command_for(&text("d"), none, false, false), Some(Command::ToggleTheme));
         assert_eq!(command_for(&text("c"), none, false, true), Some(Command::CopyLink));
+        assert_eq!(command_for(&text("t"), none, false, true), Some(Command::Language));
+        assert_eq!(command_for(&text("e"), none, false, true), Some(Command::Compose));
+        assert_eq!(command_for(&text("u"), none, false, false), Some(Command::Resume));
+        assert_eq!(command_for(&text("t"), none, true, true), None);
+        assert_eq!(command_for(&text("e"), none, true, true), None);
+        assert_eq!(command_for(&text("u"), none, true, false), None);
         assert_eq!(command_for(&text("?"), none, false, false), Some(Command::ToggleShortcuts));
     }
 

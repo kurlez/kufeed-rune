@@ -91,10 +91,36 @@ pub(super) fn list_ids(s: &AppState) -> Vec<String> {
     }
 }
 
+/// Leave the reader for another page but keep the article, so it can be resumed.
+pub(super) fn park_reader(s: &mut AppState) {
+    if s.page != Page::Reader {
+        return;
+    }
+    persist_progress(s);
+    s.reading.cancel();
+    s.reader_parked = !s.open_id.is_empty();
+    s.parked_tab = s.reader_tab;
+}
+
+pub(super) fn resume_reader(s: &mut AppState, tx: &mut Tx) -> bool {
+    if !s.reader_parked || s.open_id.is_empty() || !s.signed_in {
+        return false;
+    }
+    s.reader_parked = false;
+    s.page = Page::Reader;
+    let keys = reader_tab_keys(s);
+    s.reader_tab = s.parked_tab.min(keys.len().saturating_sub(1));
+    let db = (!s.demo).then(|| Db::open(&s.home).ok()).flatten();
+    restore_position(s, tx, db.as_ref());
+    prepare_open_article(s);
+    true
+}
+
 pub(super) fn back_from_reader(s: &mut AppState, tx: &mut Tx) {
     persist_progress(s);
     s.reading.cancel();
     s.reader_loading = false;
+    s.reader_parked = false;
     s.page = s.reading.origin;
     if s.page == Page::Feed {
         tx.scroll_to_instant("feed-scroll", 0.0, s.posters.scroll_y);
@@ -243,6 +269,7 @@ fn restore_position(s: &mut AppState, tx: &mut Tx, db: Option<&Db>) {
     s.toc_active.clear();
     s.scroll_y = y;
     s.scroll_d = 0.0;
+    s.restore_ratio = None;
     s.restore_y = (y > 0.0).then_some(y);
     s.last_progress_save = now_ms();
     tx.scroll_to_instant("reader-scroll", 0.0, y);
@@ -253,9 +280,20 @@ pub(super) fn switch_reader_tab(s: &mut AppState, next: usize, tx: &mut Tx) -> b
         return false;
     }
     persist_progress(s);
+    let ratio = (s.scroll_d > 1.0).then(|| (s.scroll_y / s.scroll_d).clamp(0.0, 1.0));
     s.reader_tab = next;
+    s.lang_translation_y = None;
+    s.lang_original_y = None;
     let db = (!s.demo).then(|| Db::open(&s.home).ok()).flatten();
     restore_position(s, tx, db.as_ref());
+    // A version opened for the first time continues at the same share of the
+    // article, so switching between the summary, the translation and the page
+    // does not throw the reader back to the top.
+    if s.restore_y.is_none() {
+        if let Some(ratio) = ratio.filter(|r| *r > 0.0) {
+            s.restore_ratio = Some(ratio);
+        }
+    }
     true
 }
 
@@ -301,6 +339,9 @@ pub(super) fn open_article(s: &mut AppState, id: &str, tx: &mut Tx) {
     s.reading.open_item = item_by_id(s, id).cloned();
     s.selected_id = id.to_string();
     s.page = Page::Reader;
+    s.reader_parked = false;
+    s.lang_translation_y = None;
+    s.lang_original_y = None;
     s.reader_tab = 0;
     s.reader_opened_at = now_ms();
     s.comments_open = false;
@@ -585,11 +626,14 @@ mod tests {
         rt.update(|_, tx| tx.scroll_to_instant("reader-scroll", 0.0, 360.0));
         settle(&mut rt);
         assert!((rt.state.scroll_y - 360.0).abs() < 1.0);
+        let ratio = rt.state.scroll_y / rt.state.scroll_d;
         rt.update(|s, tx| {
             assert!(switch_reader_tab(s, 1, tx));
         });
         settle(&mut rt);
-        assert!(rt.state.scroll_y < 1.0);
+        // The full text has never been opened, so it continues at the same share.
+        assert!(rt.state.scroll_d > 1.0);
+        assert!((rt.state.scroll_y / rt.state.scroll_d - ratio).abs() < 0.08);
         rt.update(|_, tx| tx.scroll_to_instant("reader-scroll", 0.0, 720.0));
         settle(&mut rt);
         rt.update(back_from_reader);
@@ -782,6 +826,107 @@ mod tests {
         assert_eq!(visible_ids(&s), ["b"]);
         assert_eq!(s.selected_id, "b");
         let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn switching_versions_keeps_the_place_and_language_jumps_stay_inside_the_article() {
+        let (mut s, db) = library(
+            "ratio",
+            vec![article("bi", &["sum", "full"])],
+        );
+        let para = "<p>这一段用来把文章撑长，好检查切换版本时的位置。</p>".repeat(30);
+        db.put_document("bi", "sum", &para).unwrap();
+        db.put_document(
+            "bi",
+            "full",
+            &format!("<h2 id=\"h-中文译文\">中文译文</h2>{para}<h2 id=\"h-原文\">原文</h2><p>The original paragraph stays after the translation.</p>{para}"),
+        )
+        .unwrap();
+        s.role = "admin".into();
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(false, 1.0));
+        let settle = |rt: &mut Runtime<AppState>| {
+            for _ in 0..12 {
+                rt.frame(0.016);
+            }
+        };
+        rt.update(|s, tx| open_article(s, "bi", tx));
+        settle(&mut rt);
+        rt.update(|_, tx| tx.scroll_to_instant("reader-scroll", 0.0, 280.0));
+        settle(&mut rt);
+        let ratio = rt.state.scroll_y / rt.state.scroll_d;
+        assert!(ratio > 0.05);
+        rt.update(|s, tx| assert!(switch_reader_tab(s, 1, tx)));
+        settle(&mut rt);
+        assert_eq!(rt.state.reader_tab, 1);
+        assert!((rt.state.scroll_y / rt.state.scroll_d - ratio).abs() < 0.12);
+        rt.update(|_, tx| tx.scroll_to_instant("reader-scroll", 0.0, 0.0));
+        settle(&mut rt);
+        rt.update(|s, tx| assert!(toggle_language(s, tx)));
+        settle(&mut rt);
+        assert!(rt.state.scroll_y > 80.0, "T moves from the translation into the original");
+        assert!(rt.state.reader_view_h > 1.0 && rt.state.scroll_d > 1.0);
+        let measured = rt.state.lang_original_y.expect("the original heading is measured after layout");
+        assert!((rt.state.scroll_y - measured).abs() < 3.0, "T lands on the measured original heading");
+        let at_original = rt.state.scroll_y;
+        rt.update(|s, tx| assert!(toggle_language(s, tx)));
+        settle(&mut rt);
+        assert!(rt.state.scroll_y + 40.0 < at_original, "T returns to the translation");
+        let _ = std::fs::remove_dir_all(&rt.state.home);
+    }
+
+    #[test]
+    fn leaving_the_reader_keeps_the_article_the_place_and_an_unsent_draft() {
+        let (mut s, db) = library("park", vec![article("keep", &["sum", "full"])]);
+        let body = "<p>离开阅读页之后还要回到同一段。</p>".repeat(36);
+        db.put_document("keep", "sum", &body).unwrap();
+        db.put_document("keep", "full", &body).unwrap();
+        s.role = "admin".into();
+        s.items[0].takeaway = "先记住这个角度".into();
+        s.items[0].url = "https://example.test/keep".into();
+        s.items[0].source = "blog".into();
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(false, 1.0));
+        let settle = |rt: &mut Runtime<AppState>| {
+            for _ in 0..12 {
+                rt.frame(0.016);
+            }
+        };
+        rt.update(|s, tx| open_article(s, "keep", tx));
+        settle(&mut rt);
+        rt.update(|s, tx| assert!(switch_reader_tab(s, 1, tx)));
+        settle(&mut rt);
+        rt.update(|_, tx| tx.scroll_to_instant("reader-scroll", 0.0, 220.0));
+        settle(&mut rt);
+        let place = rt.state.scroll_y;
+        assert!(place > 40.0);
+        rt.update(|s, _| {
+            assert!(dispatch(s, Command::Compose, &mut Tx::default()));
+            s.composer_angle = TextEdit::new("还没保存的角度");
+            s.composer_open = false;
+        });
+        rt.update(|s, tx| assert!(dispatch(s, Command::View(1), tx)));
+        settle(&mut rt);
+        assert!(rt.state.reader_parked);
+        assert_eq!(rt.state.page, Page::Feed);
+        rt.update(|s, _| open_item_composer(s));
+        assert_eq!(rt.state.composer_angle.text, "还没保存的角度");
+        assert!(rt.state.composer_snaps[0].url.contains("example.test"));
+        rt.update(|s, _| s.composer_open = false);
+        rt.update(|s, tx| assert!(dispatch(s, Command::Resume, tx)));
+        settle(&mut rt);
+        assert_eq!(rt.state.page, Page::Reader);
+        assert_eq!(rt.state.open_id, "keep");
+        assert_eq!(rt.state.reader_tab, 1);
+        assert!((rt.state.scroll_y - place).abs() < 2.0);
+        rt.state.creator.ideas.push(crate::creator::Idea {
+            item_ids: vec!["keep".into()],
+            status: "pooled".into(),
+            ..crate::creator::Idea::default()
+        });
+        assert_eq!(creator_mark(&rt.state, "keep"), Some("已有思路"));
+        rt.update(|s, _| open_composer_for(s, "keep"));
+        assert!(rt.state.composer_open);
+        assert_eq!(rt.state.composer_snaps[0].id, "keep");
+        let _ = std::fs::remove_dir_all(&rt.state.home);
     }
 
     #[test]

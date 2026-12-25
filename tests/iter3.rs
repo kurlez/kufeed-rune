@@ -34,11 +34,11 @@ fn toc_heading_offsets_and_jump_state() {
 }
 
 #[test]
-fn reader_font_sizes_are_fourteen_to_twenty() {
-    assert_eq!(reader_font_px(0), 14.0);
-    assert_eq!(reader_font_px(1), 16.0);
-    assert_eq!(reader_font_px(2), 18.0);
-    assert_eq!(reader_font_px(3), 20.0);
+fn reader_font_sizes_are_fifteen_to_twenty_one() {
+    assert_eq!(reader_font_px(0), 15.0);
+    assert_eq!(reader_font_px(1), 17.0);
+    assert_eq!(reader_font_px(2), 19.0);
+    assert_eq!(reader_font_px(3), 21.0);
 }
 
 #[test]

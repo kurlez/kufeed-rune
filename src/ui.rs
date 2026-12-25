@@ -131,7 +131,10 @@ pub struct AppState {
     image_usage: u64,
     scroll_y: f32,
     scroll_d: f32,
+    reader_view_h: f32,
     restore_y: Option<f32>,
+    /// Share of the article to land on once the new version has been laid out.
+    restore_ratio: Option<f32>,
     last_progress_save: i64,
     syncing: bool,
     last_sync_try: i64,
@@ -147,6 +150,12 @@ pub struct AppState {
     toc_open: bool,
     reader_options_open: bool,
     reader_header_height: f32,
+    reader_view_top: f32,
+    lang_translation_y: Option<f32>,
+    lang_original_y: Option<f32>,
+    /// The article was left for another page and can be resumed where it was.
+    reader_parked: bool,
+    parked_tab: usize,
     reader_html: std::cell::RefCell<Option<(String, String)>>,
     lightbox: Option<(String, String)>,
     reader_font: u8,
@@ -177,6 +186,8 @@ pub struct AppState {
     composer_label: TextEdit,
     composer_angle: TextEdit,
     composer_title: TextEdit,
+    /// The article whose unsent composer text is kept while the dialog is closed.
+    composer_draft_for: String,
     revision_edit: TextEdit,
     creator_rating: f64,
     approve_task: String,
@@ -237,7 +248,9 @@ impl AppState {
             image_usage: 0,
             scroll_y: 0.0,
             scroll_d: 0.0,
+            reader_view_h: 0.0,
             restore_y: None,
+            restore_ratio: None,
             last_progress_save: 0,
             syncing: false,
             last_sync_try: 0,
@@ -253,6 +266,11 @@ impl AppState {
             toc_open: false,
             reader_options_open: false,
             reader_header_height: 0.0,
+            reader_view_top: 0.0,
+            lang_translation_y: None,
+            lang_original_y: None,
+            reader_parked: false,
+            parked_tab: 0,
             reader_html: std::cell::RefCell::default(),
             lightbox: None,
             reader_font: 1,
@@ -283,6 +301,7 @@ impl AppState {
             composer_label: TextEdit::default(),
             composer_angle: TextEdit::default(),
             composer_title: TextEdit::default(),
+            composer_draft_for: String::new(),
             revision_edit: TextEdit::default(),
             creator_rating: 4.0,
             approve_task: String::new(),
@@ -666,7 +685,7 @@ fn title_style() -> TextStyle {
 }
 
 fn reader_title_style() -> TextStyle {
-    TextStyle::new(28.0, 650.0).lh(36.0)
+    TextStyle::new(27.0, 650.0).family(FONTS.heading).lh(37.0)
 }
 
 fn body_style() -> TextStyle {
@@ -679,29 +698,43 @@ fn reader_px(s: &AppState) -> f32 {
 
 fn reader_body_style(s: &AppState) -> TextStyle {
     let px = reader_px(s);
-    TextStyle::new(px, 400.0).lh(px * 1.7)
+    TextStyle::new(px, 400.0).lh(crate::html::reader_line_height(px))
 }
 
 fn reader_heading_style(s: &AppState, level: u8) -> TextStyle {
-    let px = reader_px(s);
-    let size = if level <= 1 {
-        px + 8.0
-    } else if level == 2 {
-        px + 4.0
-    } else {
-        px + 2.0
-    };
-    TextStyle::new(size, 650.0).family(FONTS.heading).lh(size * 1.35)
+    let size = crate::html::heading_px(reader_px(s), level);
+    TextStyle::new(size, 650.0).family(FONTS.heading).lh((size * 1.4).round())
+}
+
+fn reader_column(s: &AppState) -> f32 {
+    crate::html::reader_column_width(reader_px(s))
 }
 
 fn reader_md_style(s: &AppState, k: &Kit) -> MarkdownStyle {
     let px = reader_px(s);
+    let lh = crate::html::reader_line_height(px);
     MarkdownStyle::from_kit(k)
         .body_font(reader_body_style(s))
         .heading_font(1, reader_heading_style(s, 1))
         .heading_font(2, reader_heading_style(s, 2))
         .heading_font(3, reader_heading_style(s, 3))
-        .code_block_font(TextStyle::new((px - 1.0).max(12.0), 400.0).family(FONTS.code).lh(px * 1.5))
+        .heading_margin(1, 30.0, 12.0)
+        .heading_margin(2, 28.0, 10.0)
+        .heading_margin(3, 22.0, 8.0)
+        .paragraph_margin(0.0, (px * 0.85).round())
+        .list_margin(2.0, (px * 0.85).round())
+        .list(28.0, 6.0)
+        .quote(k.c.text_accent, 2.0, 14.0, k.c.text_weak)
+        .quote_margin(6.0, (px * 0.85).round())
+        .rule_margin(22.0, 22.0)
+        .image_margin(10.0, 6.0)
+        .code_margin(6.0, (px * 0.85).round())
+        .code_block_font(TextStyle::new((px - 2.0).max(12.0), 400.0).family(FONTS.code).lh(((px - 2.0) * 1.55).round()))
+        .list_item_line_height(lh)
+        // Links stay readable inside a paragraph. A full accent underline on
+        // every citation is louder than the sentence around it.
+        .link(k.c.text_base)
+        .link_underline(k.alpha(k.c.text_strong, 0.28))
 }
 
 fn meta_style() -> TextStyle {
@@ -1210,7 +1243,7 @@ fn reader_view(s: &AppState) -> El {
     } else if let Some(opinion) = people_item {
         article = article.child(text(format!("观点  ·  {}", opinion.date)).font(meta_style()).color(k.c.text_accent));
     }
-    article = article.child(text(title).font(reader_title_style().family(FONTS.heading)).color(k.c.text_strong).wrap());
+    article = article.child(text(title).font(reader_title_style()).color(k.c.text_strong).wrap());
     if let Some(item) = item {
         article = article.child(reader_meta_line(s, k, item));
         if matches!(item.kind.as_str(), "video" | "podcast" | "book" | "series") {
@@ -1220,22 +1253,27 @@ fn reader_view(s: &AppState) -> El {
             article = article.child(comments_block(s, k, Some(item)));
         }
     }
-    if s.toc_open {
-        // Measure the title, media and expanded comments above the body.
-        article = article.on_layout_tx(|s: &mut AppState, rect, tx| {
+    let waiting = (s.reader_loading || s.reading.refreshing) && body.trim().is_empty();
+    if !body.is_empty() && !s.reader_loading && !s.reading.refreshing {
+        article = article.child(missing_versions_note(s, k));
+    }
+    let note = source_note(k, body);
+    // Title, metadata and the source note sit above the body. Heading jumps
+    // need that height whether or not the table of contents is open.
+    let lead = col()
+        .w_full()
+        .gap(16.0)
+        .child(article)
+        .child(note)
+        .on_layout_tx(|s: &mut AppState, rect, tx| {
             if s.reader_header_height == rect[3] + 14.0 {
                 tx.live_only();
             } else {
                 s.reader_header_height = rect[3] + 14.0;
             }
         });
-    }
-    let waiting = (s.reader_loading || s.reading.refreshing) && body.trim().is_empty();
-    if !body.is_empty() && !s.reader_loading && !s.reading.refreshing {
-        article = article.child(missing_versions_note(s, k));
-    }
     let article =
-        col().w_full().max_w(800.0).gap(14.0).px(30.0).pb(52.0).child(article).child(if !body.trim().is_empty() {
+        col().w_full().max_w(reader_column(s)).gap(16.0).px(32.0).pb(56.0).child(lead).child(if !body.trim().is_empty() {
             reader_body(s, k, body, title)
         } else if waiting {
             col()
@@ -1255,13 +1293,19 @@ fn reader_view(s: &AppState) -> El {
         .min_h(0.0)
         .fill(k.c.page)
         .child(reader_toolbar(s, k, &tab_keys, url))
+        .child(language_bar(s, k, body))
         .child(toc_panel(s, k, body))
         .child(
             row()
                 .w_full()
                 .h(2.0)
-                .child(el().grow(progress.max(0.001)).h(2.0).fill(k.c.text_accent))
-                .child(el().grow((1.0 - progress).max(0.001)).h(2.0).fill(k.c.border_base)),
+                .items_center()
+                .child(el().grow(progress.max(0.0)).h(2.0).fill(if progress > 0.0 {
+                    k.alpha(k.c.text_accent, 0.7)
+                } else {
+                    Color::TRANSPARENT
+                }))
+                .child(el().grow((1.0 - progress).max(0.001)).h(2.0).fill(k.alpha(k.c.border_base, 0.45))),
         )
         .child(
             col()
@@ -1270,15 +1314,29 @@ fn reader_view(s: &AppState) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
+                .on_layout_tx(|s: &mut AppState, rect, tx| {
+                    if (s.reader_view_top - rect[1]).abs() < 0.5 {
+                        tx.live_only();
+                    } else {
+                        s.reader_view_top = rect[1];
+                    }
+                })
                 .on_scroll_offset_state(move |s: &mut AppState, pos: ScrollPos, tx: &mut Tx| {
                     if waiting {
                         return;
                     }
                     if let Some(y) = s.restore_y.take() {
                         tx.scroll_to_y("reader-scroll", y);
+                    } else if let Some(ratio) = s.restore_ratio {
+                        // The new version's length is known only after layout.
+                        if pos.max[1] > 1.0 {
+                            s.restore_ratio = None;
+                            tx.scroll_to_y("reader-scroll", ratio * pos.max[1]);
+                        }
                     }
                     s.scroll_y = pos.offset[1];
                     s.scroll_d = pos.max[1];
+                    s.reader_view_h = pos.viewport[1];
                 })
                 .child(col().w_full().items_center().child(if waiting {
                     article
@@ -1333,6 +1391,14 @@ fn reader_footer(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
             );
         }
     }
+    // Always present, so reaching the end does not change the article's length.
+    let finished = s.read.get(&item.id).is_some_and(|r| r.read) || s.scroll_d > 1.0 && s.scroll_y + 48.0 >= s.scroll_d;
+    let end_hint = if finished {
+        "这篇读完了。按 L 读下一篇，或按 E 记下创作角度。"
+    } else {
+        "读到文末后，按 L 读下一篇，或按 E 记下创作角度。"
+    };
+    block = block.child(text(end_hint).font(meta_style()).color(k.c.text_muted));
     let ids = &s.reading.order;
     if let Some(pos) = ids.iter().position(|id| id == &item.id) {
         let total = ids.len();
@@ -1473,8 +1539,14 @@ fn reader_toolbar(s: &AppState, k: &Kit, tab_keys: &[String], url: &str) -> El {
                 .on_press(toggle_bookmark)
                 .build(k),
         );
-    if !s.creator_forbidden && s.role.eq_ignore_ascii_case("admin") && item_by_id(s, &s.open_id).is_some() {
-        tools = tools.child(reader_button("创作").on_press(open_item_composer).build(k));
+    if can_create(s) && item_by_id(s, &s.open_id).is_some() {
+        let mark = creator_mark(s, &s.open_id);
+        let label = match mark {
+            Some("进行中") => "创作 · 进行中",
+            Some(_) => "创作 · 已有思路",
+            None => "创作",
+        };
+        tools = tools.child(reader_button(label).shortcut("E").on_press(open_item_composer).build(k));
     }
     if !url.is_empty() {
         let target = url.to_string();
@@ -1609,13 +1681,7 @@ fn toc_panel(s: &AppState, k: &Kit, body: &str) -> El {
         return el().h(0.0);
     }
     // Multiple tabs and refreshed versions can share an article id.
-    let mut doc = crate::html::parse_html_cached(&format!("{}:toc:{}", s.open_id, fnv_key(body)), body);
-    if let Some(item) = item_by_id(s, &s.open_id) {
-        crate::html::strip_duplicate_title(&mut doc, &item.title);
-    }
-    let jumps = crate::html::heading_offsets_with_images(&doc, reader_px(s), s.reader_header_height, |key| {
-        s.image_dims.get(key).copied()
-    });
+    let jumps = language_jumps(s, body);
     let active =
         crate::html::active_heading(&jumps, s.scroll_y).map(|j| j.id.clone()).unwrap_or_else(|| s.toc_active.clone());
     let mut panel = col().w_full().py(8.0).px(24.0).gap(2.0);
@@ -1663,10 +1729,20 @@ fn reader_meta_line(s: &AppState, k: &Kit, item: &Item) -> El {
     if !item.date.is_empty() {
         bits.push(item.date.clone());
     }
-    if item.rt > 0 {
+    let tab = reader_tab_keys(s).get(s.reader_tab).cloned().unwrap_or_default();
+    let units = tab_body(s, &tab).map(|body| crate::html::reading_units(&crate::html::parse_html_cached(&format!("{}:len", fnv_key(body)), body).visible_text())).unwrap_or(0);
+    if units > 0 {
+        bits.push(format!("{} 字 · 约 {} 分钟", units, crate::html::reading_minutes(units)));
+    } else if item.rt > 0 {
         bits.push(format!("约 {} 分钟", item.rt));
     }
-    let mut block = col().w_full().gap(16.0);
+    if s.scroll_d > 1.0 && s.scroll_y > 1.0 {
+        let pct = (100.0 * s.scroll_y / s.scroll_d).round() as u8;
+        if pct > 0 {
+            bits.push(format!("已读 {pct}%"));
+        }
+    }
+    let mut block = col().w_full().gap(18.0);
     if !bits.is_empty() {
         block = block.child(text(bits.join("  ·  ")).font(meta_style()).color(k.c.text_muted).wrap());
     }
@@ -1677,9 +1753,9 @@ fn reader_meta_line(s: &AppState, k: &Kit, item: &Item) -> El {
                 .gap(5.0)
                 .pl(14.0)
                 .py(3.0)
-                .border_sides([0.0, 0.0, 0.0, 2.0], k.c.text_accent)
-                .child(text("核心要点").font(meta_style()).color(k.c.text_accent))
-                .child(text(&item.takeaway).font(reader_body_style(s)).color(k.c.text_base).wrap()),
+                .border_sides([0.0, 0.0, 0.0, 2.0], k.alpha(k.c.text_accent, 0.55))
+                .child(text("核心要点").font(TextStyle::new(12.0, 600.0).tracking(0.4).lh(16.0)).color(k.c.text_accent))
+                .child(text(&item.takeaway).font(TextStyle::new(reader_px(s) - 1.0, 400.0).lh(crate::html::reader_line_height(reader_px(s) - 1.0))).color(k.c.text_base).wrap()),
         );
     }
     if let Some(fail) = s.docs.get(&(item.id.clone(), "webFail".into())) {
@@ -1930,9 +2006,203 @@ fn reader_markdown(s: &AppState, body: &str) -> String {
             return markdown.clone();
         }
     }
-    let markdown = crate::html::html_to_markdown(body);
+    // The source note is drawn separately, in a quieter style.
+    let doc = crate::html::parse_html(body);
+    let (rows, _) = crate::html::split_source_note(&doc);
+    let source = if rows.is_empty() { body.to_string() } else { strip_first_list(body) };
+    let markdown = crate::html::html_to_markdown(&source);
     *cache = Some((body.into(), markdown.clone()));
     markdown
+}
+
+fn strip_first_list(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    match (lower.find("<dl"), lower.find("</dl>")) {
+        (Some(start), Some(end)) if end > start && start < 6000 => format!("{}{}", &html[..start], &html[end + 5..]),
+        _ => html.to_string(),
+    }
+}
+
+/// Author, original title and links, set apart from the text in a smaller, quieter face.
+fn source_note(k: &Kit, body: &str) -> El {
+    if body.trim().is_empty() || !crate::html::looks_like_html(body) {
+        return el().h(0.0);
+    }
+    let doc = crate::html::parse_html_cached(&format!("{}:note", fnv_key(body)), body);
+    let (rows, _) = crate::html::split_source_note(&doc);
+    if rows.is_empty() {
+        return el().h(0.0);
+    }
+    let mut note = col().w_full().gap(3.0).pt(2.0).pb(4.0);
+    for (key, value) in rows.into_iter().take(8) {
+        if value.trim().is_empty() {
+            continue;
+        }
+        note = note.child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .child(
+                    text(key)
+                        .font(TextStyle::new(12.0, 550.0).lh(18.0))
+                        .color(k.c.text_muted)
+                        .w(132.0)
+                        .shrink()
+                        .wrap(),
+                )
+                .child(
+                    text(value)
+                        .font(TextStyle::new(12.5, 400.0).lh(18.0))
+                        .color(k.c.text_weak)
+                        .wrap()
+                        .wrap_anywhere()
+                        .grow(1.0)
+                        .max_lines(4),
+                ),
+        );
+    }
+    note
+}
+
+/// Jump between the translation and the original inside one version.
+fn language_bar(s: &AppState, k: &Kit, body: &str) -> El {
+    let Some(parts) = language_parts_of(body) else {
+        return el().h(0.0);
+    };
+    let on_original = reading_original(s, body, &parts);
+    let chip = |label: &'static str, on: bool, target: String| {
+        text(label)
+            .font(TextStyle::new(12.5, if on { 650.0 } else { 450.0 }).lh(18.0))
+            .color(if on { k.c.text_strong } else { k.c.text_muted })
+            .px(8.0)
+            .py(3.0)
+            .radius(6.0)
+            .fill(if on { k.c.layer_02 } else { Color::TRANSPARENT })
+            .hover_fill(k.c.hover)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| jump_to_heading(s, tx, &target))
+    };
+    row().w_full().justify_center().child(
+        row()
+            .w_full()
+            .max_w(reader_column(s))
+            .px(32.0)
+            .py(4.0)
+            .gap(4.0)
+            .items_center()
+            .child(text("对照").font(meta_style()).color(k.c.text_muted))
+            .child(chip("中文译文", !on_original, parts.translation))
+            .child(chip("原文", on_original, parts.original))
+            .child(text("T 切换").font(meta_style()).color(k.c.text_muted)),
+    )
+}
+
+fn language_parts_of(body: &str) -> Option<crate::html::LanguageParts> {
+    if !crate::html::looks_like_html(body) {
+        return None;
+    }
+    crate::html::language_parts(&crate::html::parse_html_cached(&format!("{}:lang", fnv_key(body)), body))
+}
+
+fn language_jumps(s: &AppState, body: &str) -> Vec<crate::html::TocJump> {
+    let mut jumps = raw_heading_jumps(s, body);
+    let scale = jump_scale(s, body);
+    let header = s.reader_header_height.max(0.0);
+    for jump in &mut jumps {
+        // The lead is measured. Only the body below it drifts.
+        if jump.y > header {
+            jump.y = header + (jump.y - header) * scale;
+        }
+    }
+    jumps
+}
+
+fn raw_heading_jumps(s: &AppState, body: &str) -> Vec<crate::html::TocJump> {
+    let doc = jump_doc(s, body);
+    crate::html::heading_offsets_with_images(&doc, reader_px(s), s.reader_header_height, |key| s.image_dims.get(key).copied())
+}
+
+fn jump_doc(s: &AppState, body: &str) -> crate::html::HtmlDoc {
+    let mut doc = crate::html::parse_html_cached(&format!("{}:toc:{}", s.open_id, fnv_key(body)), body);
+    if let Some(item) = item_by_id(s, &s.open_id) {
+        crate::html::strip_duplicate_title(&mut doc, &item.title);
+    }
+    // The source note is drawn in the measured lead, not in the Markdown body.
+    let (_, rest) = crate::html::split_source_note(&doc);
+    doc.blocks = rest;
+    doc
+}
+
+/// Heading estimates drift with font metrics and images. Scale them to the
+/// laid-out article so a jump lands on the heading instead of past it.
+fn jump_scale(s: &AppState, body: &str) -> f32 {
+    if s.scroll_d <= 1.0 || s.reader_view_h <= 1.0 {
+        return 1.0;
+    }
+    let doc = jump_doc(s, body);
+    let estimated = crate::html::content_height_with_images(&doc, reader_px(s), s.reader_header_height, |key| {
+        s.image_dims.get(key).copied()
+    });
+    let header = s.reader_header_height.max(0.0);
+    let actual = s.scroll_d + s.reader_view_h;
+    let estimated_body = estimated - header;
+    let actual_body = actual - header;
+    if estimated_body <= 1.0 || actual_body <= 1.0 {
+        return 1.0;
+    }
+    (actual_body / estimated_body).clamp(0.4, 2.0)
+}
+
+fn reading_original(s: &AppState, body: &str, parts: &crate::html::LanguageParts) -> bool {
+    if let Some(y) = s.lang_original_y {
+        return s.scroll_y + 8.0 >= y;
+    }
+    let jumps = language_jumps(s, body);
+    let current = crate::html::active_heading(&jumps, s.scroll_y).map(|j| j.id.clone()).unwrap_or_default();
+    jumps.iter().position(|j| j.id == parts.original).is_some_and(|at| {
+        jumps.iter().position(|j| j.id == current).is_some_and(|now| now >= at)
+    })
+}
+
+fn measured_language_y(s: &AppState, id: &str) -> Option<f32> {
+    let tab = reader_tab_keys(s).get(s.reader_tab).cloned().unwrap_or_default();
+    let body = tab_body(s, &tab)?;
+    let parts = language_parts_of(body)?;
+    if id == parts.original || id == "原文" {
+        s.lang_original_y
+    } else if id == parts.translation || id == "中文译文" || id == "译文" {
+        s.lang_translation_y
+    } else {
+        None
+    }
+}
+
+fn jump_to_heading(s: &mut AppState, tx: &mut Tx, id: &str) {
+    let tab = reader_tab_keys(s).get(s.reader_tab).cloned().unwrap_or_default();
+    let Some(body) = tab_body(s, &tab).map(str::to_owned) else { return };
+    let y = measured_language_y(s, id).or_else(|| {
+        let jumps = language_jumps(s, &body);
+        crate::html::apply_toc_jump(&jumps, id)
+    });
+    if let Some(y) = y {
+        s.restore_y = None;
+        s.restore_ratio = None;
+        s.scroll_y = y;
+        tx.scroll_to_y("reader-scroll", y);
+    }
+}
+
+/// T moves to whichever of the translation and the original is not being read.
+pub(super) fn toggle_language(s: &mut AppState, tx: &mut Tx) -> bool {
+    if s.page != Page::Reader {
+        return false;
+    }
+    let tab = reader_tab_keys(s).get(s.reader_tab).cloned().unwrap_or_default();
+    let Some(body) = tab_body(s, &tab).map(str::to_owned) else { return false };
+    let Some(parts) = language_parts_of(&body) else { return false };
+    let target = if reading_original(s, &body, &parts) { parts.translation } else { parts.original };
+    jump_to_heading(s, tx, &target);
+    true
 }
 
 fn reader_body(s: &AppState, k: &Kit, body: &str, title: &str) -> El {
@@ -1950,23 +2220,66 @@ fn reader_body(s: &AppState, k: &Kit, body: &str, title: &str) -> El {
             source = rest.trim_start().to_string();
         }
     }
+    if let Some((before, translation, original)) = crate::html::split_language_markdown(&source) {
+        let mut body = col().w_full().gap(0.0);
+        if !before.trim().is_empty() {
+            body = body.child(reader_markdown_view(s, k, before, "lead"));
+        }
+        return body
+            .child(language_anchor(true))
+            .child(reader_markdown_view(s, k, translation, "zh"))
+            .child(language_anchor(false))
+            .child(reader_markdown_view(s, k, original, "en"));
+    }
+    reader_markdown_view(s, k, source, "body")
+}
+
+fn reader_markdown_view(s: &AppState, k: &Kit, source: String, part: &str) -> El {
     Markdown::new(source)
-        .key(format!("md-{}-{}-{}", s.open_id, s.reader_tab, s.reader_font))
+        .key(format!("md-{}-{}-{}-{part}", s.open_id, s.reader_tab, s.reader_font))
         .style(reader_md_style(s, k))
         .selectable(true)
-        .windowed(true)
+        // Windowed Markdown can report a short height while a section is off
+        // screen, which pulls the translation and original anchors upward.
+        .windowed(false)
         .wrap_anywhere(true)
         .missing_image(MissingImage::AltText)
         .images(|src| md_images().lock().ok().and_then(|m| m.get(src).cloned()))
-        .image_frame(|el, frame| {
-            let src = frame.src.to_string();
-            let alt = frame.alt.to_string();
-            el.on_press(move |s: &mut AppState| {
-                s.lightbox = Some((src.clone(), alt.clone()));
-            })
+        .image_frame({
+            let caption_color = k.c.text_muted;
+            move |el, frame| {
+                let src = frame.src.to_string();
+                let alt = frame.alt.to_string();
+                let open_alt = alt.clone();
+                let figure = el.on_press(move |s: &mut AppState| {
+                    s.lightbox = Some((src.clone(), open_alt.clone()));
+                });
+                if alt.trim().is_empty() {
+                    figure
+                } else {
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .child(figure)
+                        .child(text(alt).font(meta_style()).color(caption_color).wrap())
+                }
+            }
         })
         .on_link(|s: &mut AppState, url| request_open_external(s, url, "正文链接"))
         .build(k)
+}
+
+/// A one-pixel mark at the translation or the original, so T lands on the heading.
+fn language_anchor(translation: bool) -> El {
+    el().w_full().h(1.0).on_layout_tx(move |s: &mut AppState, rect, tx| {
+        let y = (rect[1] - s.reader_view_top + s.scroll_y).max(0.0);
+        let slot = if translation { &mut s.lang_translation_y } else { &mut s.lang_original_y };
+        if slot.is_some_and(|prev| (prev - y).abs() < 0.5) {
+            tx.live_only();
+        } else {
+            *slot = Some(y);
+        }
+    })
 }
 
 fn render_html_doc(s: &AppState, k: &Kit, doc: &crate::html::HtmlDoc) -> El {
@@ -1993,12 +2306,7 @@ fn render_html_block(s: &AppState, k: &Kit, block: &crate::html::HtmlBlock, inde
             let mut md = body.clone();
             for (label, href) in links {
                 if !label.is_empty() && md.contains(label) {
-                    let shown = if (href.starts_with("http://") || href.starts_with("https://")) && !label.contains('↗') {
-                        format!("{label} ↗")
-                    } else {
-                        label.clone()
-                    };
-                    md = md.replacen(label, &format!("[{shown}]({href})"), 1);
+                    md = md.replacen(label, &format!("[{label}]({href})"), 1);
                 }
             }
             Markdown::new(md)
@@ -2619,11 +2927,35 @@ fn snapshot_of(item: &Item) -> crate::creator::ItemSnapshot {
     }
 }
 
+/// What the creator already holds for an article: an active task, or a pooled idea.
+pub(super) fn creator_mark(s: &AppState, id: &str) -> Option<&'static str> {
+    let id = canonical(s, id);
+    if s.creator.tasks.iter().any(|t| crate::creator::task_is_active(&t.status) && t.item_ids.iter().any(|i| canonical(s, i) == id)) {
+        return Some("进行中");
+    }
+    s.creator
+        .ideas
+        .iter()
+        .any(|idea| idea.status == "pooled" && idea.item_ids.iter().any(|i| canonical(s, i) == id))
+        .then_some("已有思路")
+}
+
 fn open_item_composer(s: &mut AppState) {
-    let Some(item) = item_by_id(s, &s.open_id).cloned() else {
+    open_composer_for(s, &s.open_id.clone());
+}
+
+/// Open the composer for one article, from the reader or from a list badge.
+pub(super) fn open_composer_for(s: &mut AppState, id: &str) {
+    let Some(item) = item_by_id(s, id).cloned() else {
         return;
     };
     s.composer_open = true;
+    s.composer_error.clear();
+    // Text typed for this article and not yet saved comes back as it was.
+    if s.composer_draft_for == item.id && s.composer_id.is_empty() {
+        refresh_creator(s);
+        return;
+    }
     s.composer_id.clear();
     s.composer_ref = crate::creator::item_ref(&item.id);
     s.composer_topic = item.topic_ids.first().cloned().unwrap_or_default();
@@ -2632,7 +2964,14 @@ fn open_item_composer(s: &mut AppState) {
     s.composer_label = TextEdit::default();
     s.composer_angle = TextEdit::default();
     s.composer_title = TextEdit::new(&item.title);
+    s.composer_draft_for = item.id.clone();
     refresh_creator(s);
+}
+
+fn clear_composer_draft(s: &mut AppState) {
+    s.composer_draft_for.clear();
+    s.composer_label = TextEdit::default();
+    s.composer_angle = TextEdit::default();
 }
 
 fn open_topic_composer(s: &mut AppState) {
@@ -2809,6 +3148,7 @@ fn post_creator_action(s: &mut AppState, body: serde_json::Value, ok_toast: &str
                     }
                     show_creator(s, state);
                     s.composer_open = false;
+                    clear_composer_draft(s);
                     s.composer_error.clear();
                     s.approve_task.clear();
                     s.toast = toast;
@@ -2912,6 +3252,8 @@ fn launch_composer_tasks(s: &mut AppState) {
                     }
                     show_creator(s, state);
                     s.composer_open = false;
+                    clear_composer_draft(s);
+                    reading::park_reader(s);
                     s.page = Page::Creator;
                     s.creator_tab = 1;
                     s.toast = "已发起创作".into();
@@ -2934,7 +3276,41 @@ fn composer_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
     }
     body = body.child(text(format!("已附素材 {} 篇", s.composer_snaps.len())).font(meta_style()).color(k.c.text_muted));
     for snap in s.composer_snaps.iter().take(6) {
-        body = body.child(text(snap.title.clone()).font(meta_style()).color(k.c.text_weak).wrap());
+        let mut line = snap.title.clone();
+        if !snap.source.is_empty() {
+            line = format!("{line} · {}", crate::labels::source_label(&snap.source));
+        }
+        body = body.child(text(line).font(meta_style()).color(k.c.text_weak).wrap());
+        if !snap.url.is_empty() {
+            body = body.child(text(snap.url.clone()).font(meta_style()).color(k.c.text_muted).wrap().max_lines(1));
+        }
+    }
+    if let Some(item) = s.composer_items.first().and_then(|id| item_by_id(s, id)).filter(|it| !it.takeaway.is_empty()) {
+        let takeaway = item.takeaway.clone();
+        body = body.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .pl(10.0)
+                .border_sides([0.0, 0.0, 0.0, 2.0], k.alpha(k.c.text_accent, 0.5))
+                .child(text(takeaway.clone()).font(meta_style()).color(k.c.text_weak).wrap().max_lines(3))
+                .child(
+                    text("用核心要点起稿")
+                        .font(meta_style())
+                        .color(k.c.text_accent)
+                        .on_press(move |s: &mut AppState| {
+                            if s.composer_angle.text.trim().is_empty() {
+                                s.composer_angle = TextEdit::new(&takeaway);
+                            } else if !s.composer_angle.text.contains(&takeaway) {
+                                let joined = format!("{}\n{}", s.composer_angle.text.trim_end(), takeaway);
+                                s.composer_angle = TextEdit::new(&joined);
+                            }
+                        }),
+                ),
+        );
+    }
+    if s.page == Page::Reader {
+        body = body.child(text("关掉后仍停在当前阅读位置，未保存的输入会保留。").font(meta_style()).color(k.c.text_muted));
     }
     let related: Vec<_> = s
         .creator
@@ -2996,13 +3372,16 @@ fn composer_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<El>) {
             .gap(8.0)
             .child(Button::new("存入思路池").variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(|s: &mut AppState| save_composer_idea(s)).build(k))
             .child(Button::new("发起创作").variant(ButtonVariant::Contrast).control_size(ControlSize::Small).on_press(|s: &mut AppState| launch_composer_tasks(s)).build(k))
-            .child(Button::new("取消").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(|s: &mut AppState| s.composer_open = false).build(k)),
+            .child(Button::new("取消").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(|s: &mut AppState| {
+                s.composer_open = false;
+                clear_composer_draft(s);
+            }).build(k)),
     );
     Dialog::new("creator-composer", "创作")
         .description("先存思路，或直接发起创作任务。")
         .open(true)
         .fit()
-        .width(560.0)
+        .width(640.0)
         .body_padded(true)
         .body_scrollable(true)
         .on_close(|s: &mut AppState| s.composer_open = false)
@@ -4553,10 +4932,7 @@ fn dispatch(s: &mut AppState, command: Command, tx: &mut Tx) -> bool {
             switch_reader_tab(s, (s.reader_tab + 1) % n, tx)
         }
         Command::View(n) => {
-            if s.page == Page::Reader {
-                persist_progress(s);
-                s.reading.cancel();
-            }
+            reading::park_reader(s);
             s.shortcuts_open = false;
             s.page = match n {
                 2 => Page::Topics,
@@ -4570,10 +4946,7 @@ fn dispatch(s: &mut AppState, command: Command, tx: &mut Tx) -> bool {
             true
         }
         Command::FocusSearch => {
-            if s.page == Page::Reader {
-                persist_progress(s);
-                s.reading.cancel();
-            }
+            reading::park_reader(s);
             s.page = Page::Feed;
             s.shortcuts_open = false;
             tx.focus_in("feed-search", "input", true);
@@ -4595,7 +4968,20 @@ fn dispatch(s: &mut AppState, command: Command, tx: &mut Tx) -> bool {
             s.shortcuts_open = !s.shortcuts_open;
             true
         }
+        Command::Language => toggle_language(s, tx),
+        Command::Compose => {
+            if s.page != Page::Reader || !can_create(s) || item_by_id(s, &s.open_id).is_none() {
+                return false;
+            }
+            open_item_composer(s);
+            true
+        }
+        Command::Resume => reading::resume_reader(s, tx),
     }
+}
+
+pub(super) fn can_create(s: &AppState) -> bool {
+    !s.creator_forbidden && s.role.eq_ignore_ascii_case("admin")
 }
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {

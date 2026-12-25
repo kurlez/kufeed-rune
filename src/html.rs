@@ -437,11 +437,139 @@ pub fn toc_entries(doc: &HtmlDoc) -> Vec<(u8, String, String)> {
 
 pub fn reader_font_px(level: u8) -> f32 {
     match level {
-        0 => 14.0,
-        1 => 16.0,
-        2 => 18.0,
-        _ => 20.0,
+        0 => 15.0,
+        1 => 17.0,
+        2 => 19.0,
+        _ => 21.0,
     }
+}
+
+/// Body line height. Chinese needs a little more air than Latin at the same size.
+pub fn reader_line_height(font_px: f32) -> f32 {
+    (font_px * 1.78).round()
+}
+
+/// Text column, padding included. About 36 Chinese characters, the width long
+/// reading stays comfortable at, and never wider than the window allows.
+pub fn reader_column_width(font_px: f32) -> f32 {
+    (font_px * 36.0 + 64.0).clamp(600.0, 760.0)
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3040}'..='\u{30ff}'
+            | '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{ff66}'..='\u{ff9d}'
+    )
+}
+
+/// Characters a reader counts: each Chinese character, and each Latin word or number.
+pub fn reading_units(text: &str) -> usize {
+    let mut units = 0;
+    let mut in_word = false;
+    for c in text.chars() {
+        if is_cjk(c) {
+            units += 1;
+            in_word = false;
+        } else if c.is_alphanumeric() {
+            if !in_word {
+                units += 1;
+            }
+            in_word = true;
+        } else {
+            in_word = false;
+        }
+    }
+    units
+}
+
+/// Minutes for a text of `units`, at a pace between Chinese and English prose.
+pub fn reading_minutes(units: usize) -> u32 {
+    ((units as f32) / 400.0).ceil().max(1.0) as u32
+}
+
+/// Where the Chinese translation and the original text start inside one body.
+/// 每日推荐 publishes both in the 「原文·译文」 version, translation first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LanguageParts {
+    pub translation: String,
+    pub original: String,
+}
+
+pub fn language_parts(doc: &HtmlDoc) -> Option<LanguageParts> {
+    let heading = |names: &[&str]| {
+        doc.blocks.iter().find_map(|b| match b {
+            HtmlBlock::Heading { level, id, text } if *level <= 3 && names.contains(&text.trim()) => {
+                Some(if id.is_empty() { text.clone() } else { id.clone() })
+            }
+            _ => None,
+        })
+    };
+    let translation = heading(&["中文译文", "译文"])?;
+    let original = heading(&["原文", "英文原文", "原文（英文）"])?;
+    Some(LanguageParts { translation, original })
+}
+
+/// Split rendered Markdown so the translation and the original can be measured.
+/// Each returned section starts at its own heading.
+pub fn split_language_markdown(markdown: &str) -> Option<(String, String, String)> {
+    let mut translation_at = None;
+    let mut original_at = None;
+    let mut offset = 0;
+    for line in markdown.split_inclusive('\n') {
+        if let Some(title) = markdown_heading_title(line) {
+            if translation_at.is_none() && matches!(title, "中文译文" | "译文") {
+                translation_at = Some(offset);
+            } else if original_at.is_none() && matches!(title, "原文" | "英文原文" | "原文（英文）") {
+                original_at = Some(offset);
+            }
+        }
+        offset += line.len();
+    }
+    let translation_at = translation_at?;
+    let original_at = original_at?;
+    if original_at <= translation_at {
+        return None;
+    }
+    Some((
+        markdown[..translation_at].to_string(),
+        markdown[translation_at..original_at].to_string(),
+        markdown[original_at..].to_string(),
+    ))
+}
+
+fn markdown_heading_title(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let marks = trimmed.bytes().take_while(|b| *b == b'#').count();
+    if !(1..=3).contains(&marks) {
+        return None;
+    }
+    let title = trimmed[marks..].trim();
+    (!title.is_empty()).then_some(title)
+}
+
+/// The source note 每日推荐 puts before the text: author, original title, links.
+/// It is shown as a quiet block, apart from the article itself.
+pub fn split_source_note(doc: &HtmlDoc) -> (Vec<(String, String)>, Vec<HtmlBlock>) {
+    let mut rows = Vec::new();
+    let mut rest = Vec::new();
+    let mut seen_text = false;
+    for block in &doc.blocks {
+        match block {
+            HtmlBlock::Meta { rows: meta } if !seen_text => rows.extend(meta.iter().cloned()),
+            HtmlBlock::Heading { level: 1, .. } if !seen_text => rest.push(block.clone()),
+            other => {
+                if !matches!(other, HtmlBlock::Heading { .. }) || seen_text || !rows.is_empty() {
+                    seen_text = true;
+                }
+                rest.push(block.clone());
+            }
+        }
+    }
+    (rows, rest)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -463,7 +591,27 @@ pub fn heading_offsets_with_images(
     chrome_h: f32,
     image_height: impl Fn(&str) -> Option<(f32, f32)>,
 ) -> Vec<TocJump> {
-    let lh = (font_px * 1.7).max(font_px + 6.0);
+    layout_offsets(doc, font_px, chrome_h, image_height).0
+}
+
+/// Estimated height of the reader scroll content, including the measured lead.
+pub fn content_height_with_images(
+    doc: &HtmlDoc,
+    font_px: f32,
+    chrome_h: f32,
+    image_height: impl Fn(&str) -> Option<(f32, f32)>,
+) -> f32 {
+    layout_offsets(doc, font_px, chrome_h, image_height).1
+}
+
+fn layout_offsets(
+    doc: &HtmlDoc,
+    font_px: f32,
+    chrome_h: f32,
+    image_height: impl Fn(&str) -> Option<(f32, f32)>,
+) -> (Vec<TocJump>, f32) {
+    let lh = reader_line_height(font_px);
+    let column = reader_column_width(font_px) - 64.0;
     let mut y = chrome_h.max(0.0);
     let mut out = Vec::new();
     for block in &doc.blocks {
@@ -477,27 +625,21 @@ pub fn heading_offsets_with_images(
                         y,
                     });
                 }
-                let heading_px = if *level <= 1 {
-                    font_px + 8.0
-                } else if *level == 2 {
-                    font_px + 4.0
-                } else {
-                    font_px + 2.0
-                };
-                y += wrap_lines(text, heading_px) * (heading_px * 1.35) + 14.0;
+                let heading_px = heading_px(font_px, *level);
+                y += wrap_lines_in(text, heading_px, column) * (heading_px * 1.4).round() + 30.0;
             }
             HtmlBlock::Paragraph { text, .. } => {
-                y += wrap_lines(text, font_px) * lh + 12.0;
+                y += wrap_lines_in(text, font_px, column) * lh + 15.0;
             }
             HtmlBlock::List { items, .. } => {
                 for item in items {
-                    y += wrap_lines(item, font_px) * lh + 6.0;
+                    y += wrap_lines_in(item, font_px, column - 28.0) * lh + 6.0;
                 }
-                y += 8.0;
+                y += 12.0;
             }
-            HtmlBlock::Quote { text } => y += wrap_lines(text, font_px) * lh + 24.0,
+            HtmlBlock::Quote { text } => y += wrap_lines_in(text, font_px, column - 28.0) * lh + 28.0,
             HtmlBlock::Code { text, .. } => {
-                y += text.lines().count().max(1) as f32 * (font_px + 4.0) + 24.0;
+                y += text.lines().count().max(1) as f32 * (font_px * 1.5) + 36.0;
             }
             HtmlBlock::Table { headers, rows } => {
                 let cols = headers.len().max(rows.first().map(|r| r.len()).unwrap_or(1)).max(1) as f32;
@@ -506,38 +648,38 @@ pub fn heading_offsets_with_images(
                 if !headers.is_empty() {
                     let lines = headers
                         .iter()
-                        .map(|c| wrap_lines_in(c, cell_font, 740.0 / cols))
+                        .map(|c| wrap_lines_in(c, cell_font, column / cols))
                         .fold(1.0, f32::max);
                     table_h += lines * lh + 8.0;
                 }
                 for row in rows {
                     let lines = row
                         .iter()
-                        .map(|c| wrap_lines_in(c, cell_font, 740.0 / cols))
+                        .map(|c| wrap_lines_in(c, cell_font, column / cols))
                         .fold(1.0, f32::max);
                     table_h += lines * lh + 8.0;
                 }
                 y += table_h + 12.0;
             }
-            HtmlBlock::Meta { rows } => y += rows.len() as f32 * (font_px + 10.0) + 8.0,
+            HtmlBlock::Meta { rows } => y += rows.len() as f32 * 22.0 + 12.0,
             HtmlBlock::Image { key, src, alt } => {
                 let lookup = if key.is_empty() { src.as_str() } else { key.as_str() };
                 let drawn = image_height(lookup)
                     .map(|(w, h)| {
                         if w > 1.0 {
-                            (h * (740.0 / w).min(1.0)).max(80.0)
+                            (h * (column / w).min(1.0)).max(80.0)
                         } else {
                             h.max(80.0)
                         }
                     })
                     .unwrap_or(240.0);
-                y += drawn + if alt.is_empty() { 12.0 } else { 28.0 };
+                y += drawn + if alt.is_empty() { 28.0 } else { 48.0 };
             }
             HtmlBlock::Rule => y += 16.0,
-            HtmlBlock::Callout { text, .. } => y += wrap_lines(text, font_px) * lh + 28.0,
+            HtmlBlock::Callout { text, .. } => y += wrap_lines_in(text, font_px, column) * lh + 28.0,
         }
     }
-    out
+    (out, y)
 }
 
 pub fn apply_toc_jump(jumps: &[TocJump], needle: &str) -> Option<f32> {
@@ -559,8 +701,12 @@ pub fn active_heading(jumps: &[TocJump], scroll_y: f32) -> Option<&TocJump> {
     current
 }
 
-fn wrap_lines(text: &str, font_px: f32) -> f32 {
-    wrap_lines_in(text, font_px, 740.0)
+pub fn heading_px(font_px: f32, level: u8) -> f32 {
+    match level {
+        0 | 1 => font_px + 7.0,
+        2 => font_px + 4.0,
+        _ => font_px + 1.0,
+    }
 }
 
 fn wrap_lines_in(text: &str, font_px: f32, column_w: f32) -> f32 {
@@ -751,12 +897,9 @@ fn inline_markdown(el: ElementRef<'_>) -> String {
                             if href.is_empty() {
                                 out.push_str(&label);
                             } else {
-                                let mut shown = label.trim().to_string();
-                                if href.starts_with("http://") || href.starts_with("https://") {
-                                    if !shown.contains('↗') {
-                                        shown.push_str(" ↗");
-                                    }
-                                }
+                                // Keep the sentence intact. An arrow after every
+                                // link turns a sourced paragraph into a row of marks.
+                                let shown = label.trim();
                                 out.push_str(&format!("[{shown}]({href})"));
                             }
                         }
@@ -820,8 +963,8 @@ mod tests {
         assert!(jumps[1].y > jumps[0].y);
         let y = apply_toc_jump(&jumps, "b").unwrap();
         assert_eq!(y, jumps[1].y);
-        assert_eq!(reader_font_px(0), 14.0);
-        assert_eq!(reader_font_px(3), 20.0);
+        assert_eq!(reader_font_px(0), 15.0);
+        assert_eq!(reader_font_px(3), 21.0);
         let small = heading_offsets(&doc, 14.0, 120.0);
         let large = heading_offsets(&doc, 20.0, 120.0);
         assert!(large[1].y > small[1].y);
@@ -829,5 +972,60 @@ mod tests {
         let tall = heading_offsets_with_images(&with_image, 16.0, 80.0, |_| Some((740.0, 400.0)));
         let short = heading_offsets_with_images(&with_image, 16.0, 80.0, |_| Some((740.0, 120.0)));
         assert!(tall[1].y > short[1].y);
+    }
+
+    #[test]
+    fn reading_measure_and_pace_follow_the_text() {
+        assert_eq!(reader_line_height(17.0), 30.0);
+        let column = reader_column_width(17.0);
+        assert!((600.0..=760.0).contains(&column));
+        assert!(reader_column_width(21.0) >= column);
+        // Chinese counts per character, Latin per word.
+        assert_eq!(reading_units("编码智能体 agentic 系统，2026 年。"), 10);
+        assert_eq!(reading_units("，。"), 0);
+        assert_eq!(reading_units(""), 0);
+        assert_eq!(reading_minutes(0), 1);
+        assert_eq!(reading_minutes(401), 2);
+    }
+
+    #[test]
+    fn a_body_with_translation_and_original_offers_both_anchors() {
+        let doc = parse_html("<h1>题</h1><h2 id=\"h-中文译文\">中文译文</h2><p>译文</p><h2 id=\"h-原文\">原文</h2><p>Text</p>");
+        let parts = language_parts(&doc).unwrap();
+        assert_eq!((parts.translation.as_str(), parts.original.as_str()), ("h-中文译文", "h-原文"));
+        assert!(language_parts(&parse_html("<h2>中文译文</h2><p>只有译文</p>")).is_none());
+        // A heading that merely mentions 原文 is not the section.
+        assert!(language_parts(&parse_html("<h2>中文译文</h2><h2>原文链接整理</h2>")).is_none());
+        let md = html_to_markdown("<h2>中文译文</h2><p>译文</p><h2>原文</h2><p>Text</p>");
+        let (before, zh, en) = split_language_markdown(&md).unwrap();
+        assert!(before.trim().is_empty());
+        assert!(zh.starts_with("## 中文译文"));
+        assert!(en.starts_with("## 原文"));
+        assert!(split_language_markdown("## 中文译文\n\n只有译文\n").is_none());
+        let linked = html_to_markdown(r#"<p>见 <a href="https://example.test">来源</a>。</p>"#);
+        assert!(linked.contains("[来源](https://example.test)"), "{linked}");
+        assert!(!linked.contains('↗'), "{linked}");
+    }
+
+    #[test]
+    fn the_source_note_is_separated_from_the_article() {
+        let doc = parse_html("<h1>题</h1><dl><div><dt>作者</dt><dd>甲</dd></div></dl><p>正文</p><dl><div><dt>附表</dt><dd>乙</dd></div></dl>");
+        let (rows, rest) = split_source_note(&doc);
+        assert_eq!(rows, vec![("作者".to_string(), "甲".to_string())]);
+        assert_eq!(rest.len(), 3, "title, body and the later list stay in the article");
+        let (none, all) = split_source_note(&parse_html("<p>正文</p>"));
+        assert!(none.is_empty() && all.len() == 1);
+    }
+
+    #[test]
+    fn content_height_covers_the_last_heading_and_grows_with_images() {
+        let doc = parse_html("<h2 id=\"a\">中文译文</h2><p>一段译文。</p><h2 id=\"b\">原文</h2><p>Original.</p>");
+        let jumps = heading_offsets(&doc, 17.0, 200.0);
+        let height = content_height_with_images(&doc, 17.0, 200.0, |_| None);
+        assert!(height > jumps.last().unwrap().y);
+        let with_image = parse_html("<h2 id=\"a\">图前</h2><p><img data-k=\"pic\" alt=\"图\"></p><h2 id=\"b\">图后</h2>");
+        let tall = content_height_with_images(&with_image, 17.0, 80.0, |_| Some((740.0, 400.0)));
+        let short = content_height_with_images(&with_image, 17.0, 80.0, |_| Some((740.0, 120.0)));
+        assert!(tall > short);
     }
 }
