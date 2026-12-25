@@ -452,11 +452,19 @@ fn reload_state(s: &mut AppState, db: &Db) {
     }
     s.role = db.meta("role").ok().flatten().unwrap_or_default();
     s.creator_forbidden = db.meta("creator_forbidden").ok().flatten().as_deref() == Some("1");
-    if let Ok(Some(raw)) = db.meta("creator_state") {
-        if let Ok(state) = crate::creator::parse_creator_state(&raw) {
-            s.creator = state;
-        }
+    if let Some(state) = stored_creator(db) {
+        s.creator = state;
     }
+}
+
+fn stored_creator(db: &Db) -> Option<crate::creator::CreatorState> {
+    crate::creator::parse_creator_state(&db.meta("creator_state").ok()??).ok()
+}
+
+// Replies can reach the UI in a different order than they were saved. The saved
+// state is the newest one, whichever reply this is.
+fn show_creator(s: &mut AppState, reply: crate::creator::CreatorState) {
+    s.creator = Db::open(&s.home).ok().and_then(|db| stored_creator(&db)).unwrap_or(reply);
 }
 
 fn load_app_icon(s: &mut AppState) {
@@ -2750,7 +2758,7 @@ fn refresh_creator(s: &mut AppState) {
             }
             match result {
                 Ok(state) => {
-                    s.creator = state;
+                    show_creator(s, state);
                     s.creator_forbidden = false;
                     cache_creator_images(s);
                     load_creator_disk_images(s);
@@ -2799,7 +2807,7 @@ fn post_creator_action(s: &mut AppState, body: serde_json::Value, ok_toast: &str
                     if CookieJar::load(&cookie_path(&home)) != jar {
                         let _ = jar.save(&cookie_path(&home));
                     }
-                    s.creator = state;
+                    show_creator(s, state);
                     s.composer_open = false;
                     s.composer_error.clear();
                     s.approve_task.clear();
@@ -2902,7 +2910,7 @@ fn launch_composer_tasks(s: &mut AppState) {
                     if CookieJar::load(&cookie_path(&home)) != jar {
                         let _ = jar.save(&cookie_path(&home));
                     }
-                    s.creator = state;
+                    show_creator(s, state);
                     s.composer_open = false;
                     s.page = Page::Creator;
                     s.creator_tab = 1;
@@ -4673,6 +4681,19 @@ pub fn run() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn a_late_creator_reply_cannot_hide_a_newer_edit() {
+        let mut s = AppState::blank();
+        s.home = std::env::temp_dir().join(format!("df-creator-order-{}-{}", std::process::id(), now_ms()));
+        let db = Db::open(&s.home).unwrap();
+        let state = |angle: &str| serde_json::json!({"ideas":[{"id":"i1","angle":angle}],"tasks":[]}).to_string();
+        let old = crate::creator::parse_creator_state(&state("旧角度")).unwrap();
+        db.save_creator_edit(&state("新角度")).unwrap();
+        show_creator(&mut s, old);
+        assert_eq!(s.creator.ideas[0].angle, "新角度");
+        let _ = std::fs::remove_dir_all(&s.home);
+    }
 
     #[test]
     fn application_uses_the_configured_server_and_open_confirmation() {
