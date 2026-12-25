@@ -6,7 +6,7 @@ pub(super) fn overlay_open(s: &AppState) -> bool {
 }
 
 pub(super) fn command(s: &AppState, ev: &KeyEvent, text_focused: bool) -> Option<Command> {
-    // Keep normal open/back bindings for H, L, dialogs and single-column lists.
+    // Only the feed grid gives the arrow keys a column meaning.
     let command = keys::command_for(&ev.key, ev.mods, text_focused, s.page == Page::Reader)?;
     if s.page == Page::Feed && s.pending_external.is_none() && !overlay_open(s) {
         match ev.key {
@@ -190,12 +190,110 @@ mod tests {
         assert_eq!(s.page, Page::Reader);
         press(&mut s, Key::Right);
         assert_eq!(s.reader_tab, 1);
+        press(&mut s, Key::Text("l".into()));
+        assert_eq!((s.open_id.as_str(), s.reader_tab), ("1", 0));
         press(&mut s, Key::Text("h".into()));
+        assert_eq!((s.open_id.as_str(), s.page == Page::Reader), ("0", true));
+        press(&mut s, Key::Right);
+        assert_eq!(s.reader_tab, 1);
+        press(&mut s, Key::Left);
         assert_eq!(s.reader_tab, 0);
         press(&mut s, Key::Text("]".into()));
         assert_eq!(s.open_id, "1");
         press(&mut s, Key::Left);
         assert_eq!(s.page, Page::Feed);
+    }
+
+    fn letter(rt: &mut Runtime<AppState>, text: &str) {
+        rt.key(key(Key::Text(text.into())));
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+    }
+
+    #[test]
+    fn reader_letters_scroll_inside_an_article_and_step_between_articles() {
+        let mut s = grid(3);
+        let body = "<p>这是用来验证滚动的测试段落。</p>".repeat(120);
+        for item in &mut s.items {
+            item.read_tabs = vec!["sum".into(), "full".into()];
+            for tab in ["sum", "full"] {
+                s.docs.insert((item.id.clone(), tab.into()), body.clone());
+            }
+        }
+        open_article(&mut s, "1", &mut Tx::default());
+        let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+        rt.on_key = Some(on_key);
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        letter(&mut rt, "k");
+        assert_eq!(rt.state.scroll_y, 0.0);
+        letter(&mut rt, "j");
+        let line = rt.state.scroll_y;
+        assert!(line > 0.0 && line < 300.0, "{line}");
+        // A held key may repeat before the next frame.
+        rt.key(key(Key::Text("j".into())));
+        letter(&mut rt, "j");
+        assert!((rt.state.scroll_y - 3.0 * line).abs() < 1.0);
+        letter(&mut rt, "k");
+        assert!((rt.state.scroll_y - 2.0 * line).abs() < 1.0);
+        assert_eq!((rt.state.open_id.as_str(), rt.state.reader_tab), ("1", 0));
+
+        rt.update(|s, tx| assert!(switch_reader_tab(s, 1, tx)));
+        letter(&mut rt, "l");
+        assert_eq!(rt.state.open_id, "2");
+        letter(&mut rt, "l");
+        assert_eq!(rt.state.open_id, "2", "the last article has no next one");
+        letter(&mut rt, "h");
+        letter(&mut rt, "h");
+        assert_eq!(rt.state.open_id, "0");
+        letter(&mut rt, "h");
+        assert_eq!(rt.state.open_id, "0");
+        assert!(rt.state.page == Page::Reader, "H never leaves the article");
+    }
+
+    #[test]
+    fn letters_typed_into_any_field_do_not_move_or_scroll() {
+        // The composer opens over the reader. Its note, title and label fields
+        // and the feed search must all receive the letters as text.
+        let mut s = grid(3);
+        s.role = "admin".into();
+        for item in &mut s.items {
+            item.title.push_str(" hjkl");
+        }
+        s.docs.insert(("1".into(), "sum".into()), "<p>正文</p>".repeat(200));
+        open_article(&mut s, "1", &mut Tx::default());
+        open_item_composer(&mut s);
+        let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+        rt.on_key = Some(on_key);
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        for label in ["角度简称", "创作角度 / 想法", "任务标题"] {
+            rt.click_by_role("textbox", label);
+            for text in ["h", "j", "k", "l"] {
+                letter(&mut rt, text);
+            }
+        }
+        assert!(rt.state.composer_open);
+        assert_eq!(rt.state.composer_label.text, "hjkl");
+        assert_eq!(rt.state.composer_angle.text, "hjkl");
+        assert_eq!(rt.state.composer_title.text.matches("hjkl").count(), 2);
+        assert_eq!((rt.state.open_id.as_str(), rt.state.scroll_y), ("1", 0.0));
+
+        rt.update(|s, _| s.composer_open = false);
+        rt.update(|s, tx| assert!(dispatch(s, Command::FocusSearch, tx)));
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        let selected = rt.state.selected_id.clone();
+        for text in ["h", "j", "k", "l"] {
+            letter(&mut rt, text);
+        }
+        assert_eq!(rt.state.search.text, "hjkl");
+        assert!(rt.state.page == Page::Feed);
+        assert_eq!(rt.state.selected_id, selected);
     }
 
     #[test]

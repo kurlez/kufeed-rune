@@ -8,6 +8,8 @@ pub enum Command {
     Prev,
     ColumnLeft,
     ColumnRight,
+    /// Scroll the open article by a few lines, down for positive.
+    LineScroll(i32),
     PageScroll(i32),
     ArticleStart,
     ArticleEnd,
@@ -81,6 +83,10 @@ fn text_command(text: &str, shift: bool, in_reader: bool) -> Option<Command> {
             " " => return Some(Command::PageScroll(if shift { -1 } else { 1 })),
             "G" => return Some(Command::ArticleEnd),
             "g" => return Some(if shift { Command::ArticleEnd } else { Command::ArticleStart }),
+            "h" | "H" if !shift => return Some(Command::Prev),
+            "l" | "L" if !shift => return Some(Command::Next),
+            "j" | "J" if !shift => return Some(Command::LineScroll(1)),
+            "k" | "K" if !shift => return Some(Command::LineScroll(-1)),
             _ => {}
         }
     }
@@ -96,7 +102,6 @@ fn text_command(text: &str, shift: bool, in_reader: bool) -> Option<Command> {
     match text {
         "j" | "J" => Some(Command::Next),
         "k" | "K" => Some(Command::Prev),
-        "l" | "L" if in_reader => Some(Command::TabNext),
         "l" | "L" => Some(Command::Open),
         "h" | "H" => Some(Command::Back),
         "o" => Some(Command::Open),
@@ -131,11 +136,11 @@ pub const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "阅读页",
         &[
-            ("J / ↓ / ]", "下一篇"),
-            ("K / ↑ / [", "上一篇"),
-            ("L / →", "下一个阅读版本"),
-            ("H / ← / Backspace", "上一个版本，在首个版本时返回"),
-            ("Tab", "循环切换阅读版本"),
+            ("H / ↑ / [", "上一篇"),
+            ("L / ↓ / ]", "下一篇"),
+            ("J / K", "在本篇内向下或向上滚动"),
+            ("Tab / →", "切换到下一个阅读版本"),
+            ("← / Backspace", "上一个版本，在首个版本时返回"),
             ("空格 / Shift+空格", "向下或向上翻一页"),
             ("g / G", "跳到文章开头或结尾"),
             ("Esc", "返回原列表"),
@@ -180,8 +185,6 @@ mod tests {
         assert_eq!(command_for(&text("j"), none, false, false), Some(Command::Next));
         assert_eq!(command_for(&text("l"), none, false, false), Some(Command::Open));
         assert_eq!(command_for(&text("h"), none, false, false), Some(Command::Back));
-        assert_eq!(command_for(&text("l"), none, false, true), Some(Command::TabNext));
-        assert_eq!(command_for(&text("h"), none, false, true), Some(Command::Back));
         assert_eq!(command_for(&Key::Right, none, false, false), Some(Command::Open));
         assert_eq!(command_for(&Key::Right, none, false, true), Some(Command::TabNext));
         assert_eq!(command_for(&Key::Left, none, false, true), Some(Command::Back));
@@ -206,6 +209,24 @@ mod tests {
         assert_eq!(command_for(&text("d"), none, false, false), Some(Command::ToggleTheme));
         assert_eq!(command_for(&text("c"), none, false, true), Some(Command::CopyLink));
         assert_eq!(command_for(&text("?"), none, false, false), Some(Command::ToggleShortcuts));
+    }
+
+    #[test]
+    fn reader_letters_move_between_articles_and_scroll_within_one() {
+        let shift = Mods { shift: true, ..Mods::NONE };
+        for (key, command) in [
+            ("h", Command::Prev),
+            ("l", Command::Next),
+            ("j", Command::LineScroll(1)),
+            ("k", Command::LineScroll(-1)),
+        ] {
+            // Caps Lock sends the capital letter without Shift.
+            for key in [key.to_owned(), key.to_uppercase()] {
+                assert_eq!(command_for(&text(&key), Mods::NONE, false, true), Some(command));
+                assert_eq!(command_for(&text(&key), Mods::NONE, true, true), None);
+                assert_eq!(command_for(&text(&key), shift, false, true), None);
+            }
+        }
     }
 
     #[test]

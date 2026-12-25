@@ -1060,6 +1060,9 @@ fn poster_el(s: &AppState, item: &Item, k: &Kit, w: f32, h: f32) -> El {
     }
 }
 
+/// About three lines of body text per J or K press.
+const READER_LINE_STEP: f32 = 84.0;
+
 fn reader_tab_keys(s: &AppState) -> Vec<String> {
     let mut keys = Vec::new();
     if let Some(item) = s.items.iter().find(|it| it.id == s.open_id) {
@@ -1275,7 +1278,7 @@ fn reader_footer(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
                                 .variant(ButtonVariant::Neutral)
                                 .control_size(ControlSize::Small)
                                 .disabled(pos == 0)
-                                .shortcut("[")
+                                .shortcut("H")
                                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                                     if pos > 0 {
                                         reader_step(s, -1, tx);
@@ -1289,7 +1292,7 @@ fn reader_footer(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
                                 .variant(ButtonVariant::Neutral)
                                 .control_size(ControlSize::Small)
                                 .disabled(pos + 1 >= total)
-                                .shortcut("]")
+                                .shortcut("L")
                                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                                     if pos + 1 < total {
                                         reader_step(s, 1, tx);
