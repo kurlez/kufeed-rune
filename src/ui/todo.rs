@@ -20,25 +20,49 @@ impl TodoFilter {
     }
 }
 
-// Imported tasks have their own IDs. Use the linked article only for reading,
-// and always use the task ID for mutations sent to /api/todo.
-fn visible_todos(s: &AppState) -> impl Iterator<Item = (&TodoItem, &str)> {
-    let articles: HashSet<_> = s.items.iter().map(|it| it.id.as_str()).collect();
-    s.todos
-        .iter()
-        .filter(|t| s.todo_filter.matches(t))
-        .map(move |t| {
-            let id = if articles.contains(t.feed_id.as_str()) {
-                &t.feed_id
-            } else {
-                &t.id
-            };
-            (t, id.as_str())
-        })
+/// True when the task was made from this article, under any of its ids.
+pub(super) fn belongs_to(s: &AppState, todo: &TodoItem, id: &str) -> bool {
+    todo.id == id || todo.feed_id == id || canonical(s, &todo.id) == id || canonical(s, &todo.feed_id) == id
+}
+
+/// The article a task opens. Imported tasks have their own IDs, so use the
+/// linked article only for reading and the task ID for changes sent to
+/// /api/todo.
+fn article_of<'a>(s: &'a AppState, todo: &'a TodoItem, listed: &HashSet<&str>) -> &'a str {
+    let linked = canonical(s, &todo.feed_id);
+    if listed.contains(linked) {
+        linked
+    } else {
+        canonical(s, &todo.id)
+    }
+}
+
+// The second value identifies the row. It is the article id, except for a
+// further task on the same article, which needs a row of its own to be
+// selectable.
+fn visible_todos(s: &AppState) -> impl Iterator<Item = (&TodoItem, String)> {
+    let listed: HashSet<_> = s.items.iter().map(|it| it.id.as_str()).collect();
+    let mut seen = HashSet::new();
+    s.todos.iter().filter(|t| s.todo_filter.matches(t)).map(move |t| {
+        let id = article_of(s, t, &listed);
+        let row = if seen.insert(id) { id.to_owned() } else { format!("{ROW}{}", t.id) };
+        (t, row)
+    })
+}
+
+const ROW: &str = "task:";
+
+/// The article behind a selected row.
+pub(super) fn row_article(s: &AppState, row: &str) -> String {
+    let todo = row.strip_prefix(ROW).and_then(|id| s.todos.iter().find(|t| t.id == id));
+    let Some(todo) = todo else {
+        return row.to_owned();
+    };
+    article_of(s, todo, &s.items.iter().map(|it| it.id.as_str()).collect()).to_owned()
 }
 
 pub(super) fn todo_ids(s: &AppState) -> Vec<String> {
-    visible_todos(s).map(|(_, id)| id.to_string()).collect()
+    visible_todos(s).map(|(_, id)| id).collect()
 }
 
 pub(super) fn open_todo(s: &mut AppState, id: &str, tx: &mut Tx) {
@@ -47,8 +71,9 @@ pub(super) fn open_todo(s: &mut AppState, id: &str, tx: &mut Tx) {
     };
     let url = todo.url.clone();
     s.selected_id = id.into();
-    if item_by_id(s, id).is_some() {
-        open_article(s, id, tx);
+    let article = row_article(s, id);
+    if item_by_id(s, &article).is_some() {
+        open_article(s, &article, tx);
     } else if let Some(link) = url::Url::parse(url.trim())
         .ok()
         .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
@@ -106,14 +131,21 @@ fn update_todo(s: &mut AppState, op: TodoOp) {
 }
 
 pub(super) fn toggle_bookmark_id(s: &mut AppState, id: &str) {
-    let existing = s
-        .todos
-        .iter()
-        .filter(|t| t.id == id || t.feed_id == id)
-        .min_by_key(|t| t.deleted);
-    let op = match existing {
-        Some(t) if t.deleted => TodoOp::Restore { id: t.id.clone() },
-        Some(t) => TodoOp::Remove { id: t.id.clone() },
+    // Duplicate records can each carry a bookmark. Removing only one of them
+    // would leave the article marked.
+    let own: Vec<_> = s.todos.iter().filter(|t| belongs_to(s, t, id)).collect();
+    let active: Vec<_> = own.iter().filter(|t| !t.deleted).map(|t| t.id.clone()).collect();
+    if !active.is_empty() {
+        for id in active {
+            update_todo(s, TodoOp::Remove { id });
+        }
+        if s.page == Page::Feed && s.filter == Filter::Bookmarked {
+            ensure_selection(s);
+        }
+        return;
+    }
+    let op = match own.first() {
+        Some(t) => TodoOp::Restore { id: t.id.clone() },
         None => {
             let Some(item) = item_by_id(s, id) else {
                 return;
@@ -177,7 +209,7 @@ pub(super) fn todo_view(s: &AppState, k: &Kit) -> El {
         );
     }
     for (todo, target) in rows {
-        list = list.child(todo_row(s, k, todo, target));
+        list = list.child(todo_row(s, k, todo, &target));
     }
     col()
         .w_full()
@@ -466,5 +498,45 @@ mod tests {
         assert_eq!(t.note, "带笔记");
         drop(db);
         let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn duplicate_bookmarks_have_their_own_rows_and_are_removed_together() {
+        let mut s = sample();
+        let main = "ab32ee925d";
+        s.aliases.insert("old_copy".into(), main.into());
+        s.todos = parse_todo_list(
+            r#"[
+            {"id":"task_1","feedId":"ab32ee925d","title":"棋","note":"带笔记"},
+            {"id":"old_copy","title":"同一篇","note":"另一条笔记"},
+            {"id":"task_2","title":"旧链接","url":"https://example.test/old"}
+        ]"#,
+        )
+        .unwrap();
+        // Both notes stay visible, and the keyboard can pass the second row.
+        let rows = todo_ids(&s);
+        assert_eq!(rows, [main, "task:old_copy", "task_2"]);
+        s.selected_id = main.into();
+        for row in &rows[1..] {
+            assert!(apply_command(&mut s, Command::Next));
+            assert_eq!(&s.selected_id, row);
+        }
+        s.selected_id = rows[1].clone();
+        assert_eq!(action_id(&s), main);
+        open_todo(&mut s, &rows[1], &mut Tx::default());
+        assert_eq!(s.open_id, main);
+        assert_eq!(s.reading.order.iter().filter(|id| *id == main).count(), 1);
+
+        s.page = Page::Feed;
+        s.filter = Filter::Bookmarked;
+        assert_eq!(visible_ids(&s), [main]);
+        assert!(is_bookmarked(&s, main));
+        toggle_bookmark_id(&mut s, main);
+        assert!(!is_bookmarked(&s, main));
+        assert!(visible_ids(&s).is_empty());
+        assert_eq!(s.todos.iter().filter(|t| t.deleted).count(), 2);
+        assert!(s.todos.iter().any(|t| t.id == "old_copy" && t.note == "另一条笔记"), "notes are kept");
+        toggle_bookmark_id(&mut s, main);
+        assert!(is_bookmarked(&s, main));
     }
 }

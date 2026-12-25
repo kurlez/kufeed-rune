@@ -91,8 +91,10 @@ fn warm_hint(s: &mut AppState, now: i64) {
     let image_max = s.image_max;
     s.jobs.warming = Some(id.clone());
     std::thread::spawn(move || {
-        let jar = CookieJar::load(&cookie_path(&home));
-        if let (Ok(mut client), Ok(db)) = (Client::new(server, jar), Db::open(&home)) {
+        let _ = guarded(|| {
+            let jar = CookieJar::load(&cookie_path(&home));
+            let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
+            let db = Db::open(&home).map_err(|e| e.to_string())?;
             sync::warm_articles(
                 &mut client,
                 &db,
@@ -101,7 +103,8 @@ fn warm_hint(s: &mut AppState, now: i64) {
                 || !canceled.load(Ordering::Acquire),
                 |_, _| {},
             );
-        }
+            Ok(())
+        });
         handle.update(move |s, tx| {
             if s.session_id != session {
                 return;
@@ -118,10 +121,13 @@ fn warm_hint(s: &mut AppState, now: i64) {
 }
 
 pub(super) fn poll_updates(s: &mut AppState) -> bool {
+    let now = now_ms();
+    if s.signed_in && reading::retry_if_due(s, now) {
+        return true;
+    }
     if !s.signed_in || s.syncing || s.jobs.uploading {
         return false;
     }
-    let now = now_ms();
     if !s.caching && now - s.last_sync_try >= sync_interval(s.link) {
         start_sync(s, false);
         return true;
@@ -140,7 +146,7 @@ pub(super) fn poll_updates(s: &mut AppState) -> bool {
     let session = s.session_id;
     let canceled = s.jobs.canceled.clone();
     std::thread::spawn(move || {
-        let result = (|| {
+        let result = guarded(|| {
             let jar = CookieJar::load(&cookie_path(&home));
             let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
             let db = Db::open(&home).map_err(|e| e.to_string())?;
@@ -148,7 +154,7 @@ pub(super) fn poll_updates(s: &mut AppState) -> bool {
                 return Ok(0);
             }
             sync::flush_outbox(&mut client, &db)
-        })();
+        });
         handle.update(move |s, _| {
             if s.session_id != session || !s.signed_in {
                 return;
@@ -161,6 +167,7 @@ pub(super) fn poll_updates(s: &mut AppState) -> bool {
                     if let Ok(db) = Db::open(&s.home) {
                         if let Ok(read) = db.load_read() {
                             s.read = read;
+                            merge_reads(s);
                         }
                         if let Ok(todos) = db.load_todos() {
                             s.todos = todos;
@@ -220,7 +227,7 @@ pub(super) fn start_reading_cache(
     let session = s.session_id;
     let canceled = s.jobs.canceled.clone();
     std::thread::spawn(move || {
-        let result = (|| {
+        let result = guarded(|| {
             let jar = CookieJar::load(&cookie_path(&home));
             let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
             let db = Db::open(&home).map_err(|e| e.to_string())?;
@@ -247,12 +254,18 @@ pub(super) fn start_reading_cache(
                             s.cache_done = done;
                             s.cache_total = total;
                             s.status = format!("{label} {done}/{total}");
+                            // Show the open article as soon as the queue saves it.
+                            if s.page == Page::Reader && !reading::has_active_body(s) {
+                                if let Ok(db) = Db::open(&s.home) {
+                                    reading::load_open_docs(s, &db);
+                                }
+                            }
                         });
                     }
                     true
                 },
             )
-        })();
+        });
         handle.update(move |s, _| {
             if s.session_id != session || !s.signed_in {
                 return;
@@ -264,9 +277,7 @@ pub(super) fn start_reading_cache(
                     s.status = format!("{label}完成 {done}/{}", s.cache_total);
                     if let Ok(db) = Db::open(&s.home) {
                         if s.page == Page::Reader {
-                            if let Ok(docs) = db.load_documents_for(&s.open_id) {
-                                s.docs.extend(docs);
-                            }
+                            reading::load_open_docs(s, &db);
                         }
                         s.image_usage = db.image_usage().unwrap_or(s.image_usage);
                     }
@@ -281,6 +292,12 @@ pub(super) fn start_reading_cache(
             }
         });
     });
+}
+
+/// A worker that panics must still report back. Otherwise its busy flag stays
+/// set and the same work can never start again.
+pub(super) fn guarded<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| Err("内部错误，请重试".into()))
 }
 
 fn sync_interval(link: Link) -> i64 {
@@ -308,6 +325,9 @@ pub(super) fn next_deadline(s: &AppState, now: i64) -> Option<i64> {
         if let (Link::Online, Some(when)) = (s.link, s.jobs.upload_after) {
             schedule(when);
         }
+    }
+    if let Some(at) = s.reading.retry_at.filter(|_| s.signed_in && s.page == Page::Reader && !s.reader_loading) {
+        schedule(at);
     }
     if s.page == Page::Reader && !s.reader_loading && s.restore_y.is_none() {
         if s.scroll_d > 0.0 && s.reading.position_changed(s.scroll_y) {

@@ -1634,7 +1634,7 @@ mod tests {
     fn crash_writer() {
         let Some(home) = std::env::var_os("DF_CRASH_HOME") else { return };
         let db = Db::open(Path::new(&home)).unwrap();
-        for rev in 1.. {
+        for rev in 1..5000 {
             db.upsert_feed_incremental(&revision(rev)).unwrap();
             db.set_read("item0000", rev % 2 == 0, rev as i64, "manual").unwrap();
         }

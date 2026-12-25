@@ -52,7 +52,7 @@ mod tests {
         assert_eq!(at(WINDOWS.sans, order[0]), 0);
         assert_eq!(WINDOWS.heading, Family::Sans);
         assert_eq!(WINDOWS.code, Family::Mono);
-        assert!(!WINDOWS.italic_lead);
+        assert_eq!((WINDOWS.italic_lead, DEFAULT.italic_lead), (false, true));
     }
 
     #[test]
@@ -62,7 +62,6 @@ mod tests {
         assert_eq!(DEFAULT.mono, "ui-monospace");
         assert_eq!(DEFAULT.heading, Family::Named("Songti SC, SimSun, Noto Serif CJK SC, Noto Serif SC"));
         assert_eq!(DEFAULT.code, Family::Sans);
-        assert!(DEFAULT.italic_lead);
         let (own, other) = if cfg!(windows) { (WINDOWS, DEFAULT) } else { (DEFAULT, WINDOWS) };
         assert_eq!(FONTS.sans, own.sans);
         assert_ne!(FONTS.sans, other.sans);

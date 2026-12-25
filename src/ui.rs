@@ -15,7 +15,7 @@ use rune_kit::{
 use crate::keys::{self, Command};
 
 mod caching;
-use caching::{start_reader_sync, start_reading_cache, Jobs};
+use caching::{guarded, start_reader_sync, start_reading_cache, Jobs};
 mod feed;
 use feed::{shell, feed_view, visible_ids, search_changed};
 mod fonts;
@@ -110,6 +110,8 @@ pub struct AppState {
     cache_edit: TextEdit,
     math: math::Client,
     items: Vec<Item>,
+    /// Hidden duplicate id -> the id listed for the same article.
+    aliases: HashMap<String, String>,
     topics: Vec<Topic>,
     read: HashMap<String, ReadRec>,
     todos: Vec<TodoItem>,
@@ -215,6 +217,7 @@ impl AppState {
             cache_edit: TextEdit::new(""),
             math: math::Client::default(),
             items: Vec::new(),
+            aliases: HashMap::new(),
             topics: Vec::new(),
             read: HashMap::new(),
             todos: Vec::new(),
@@ -361,6 +364,64 @@ fn load_demo(s: &mut AppState) {
     }
 }
 
+/// Show a new item list. Ids held by the open article, the selection and the
+/// reading order follow an article that was merged into another record.
+fn apply_items(s: &mut AppState, items: Vec<Item>, aliases: HashMap<String, String>) {
+    reading::keep_tab(s, |s| {
+        if s.reading.open_item.as_ref().is_none_or(|it| it.id != s.open_id) {
+            s.reading.open_item = item_by_id(s, &s.open_id).cloned();
+        }
+        s.items = items;
+        s.aliases = aliases;
+        let aliases = &s.aliases;
+        let follow = |id: &mut String| {
+            if let Some(to) = aliases.get(id.as_str()) {
+                id.clone_from(to);
+            }
+        };
+        let open = s.open_id.clone();
+        follow(&mut s.open_id);
+        follow(&mut s.selected_id);
+        follow(&mut s.reading.resume_id);
+        s.reading.order.iter_mut().for_each(follow);
+        let mut seen = HashSet::new();
+        s.reading.order.retain(|id| seen.insert(id.clone()));
+        if s.open_id != open {
+            let moved: Vec<_> = s.docs.keys().filter(|(id, _)| *id == open).cloned().collect();
+            for key in moved {
+                if let Some(body) = s.docs.remove(&key) {
+                    s.docs.entry((s.open_id.clone(), key.1)).or_insert(body);
+                }
+            }
+        }
+        if let Some(item) = s.items.iter().find(|it| it.id == s.open_id) {
+            s.reading.open_item = Some(item.clone());
+        }
+    });
+    merge_reads(s);
+}
+
+/// The id shown for an article, which differs from `id` for a hidden duplicate.
+fn canonical<'a>(s: &'a AppState, id: &'a str) -> &'a str {
+    s.aliases.get(id).map_or(id, String::as_str)
+}
+
+/// Read marks stay under the ids the server uses. The listed article shows the
+/// newest mark of all its duplicates.
+fn merge_reads(s: &mut AppState) {
+    for (alias, id) in &s.aliases {
+        if let Some(mark) = s.read.get(alias).cloned() {
+            if s.read.get(id).is_none_or(|own| own.at < mark.at) {
+                s.read.insert(id.clone(), mark);
+            }
+        }
+    }
+}
+
+fn is_bookmarked(s: &AppState, id: &str) -> bool {
+    s.todos.iter().any(|t| !t.deleted && todo::belongs_to(s, t, id))
+}
+
 fn reload_db(s: &mut AppState, db: &Db) {
     if let Some((id, tab, pct)) =
         db.meta("resume_reader").ok().flatten().and_then(|v| serde_json::from_str::<(String, String, u8)>(&v).ok())
@@ -370,18 +431,17 @@ fn reload_db(s: &mut AppState, db: &Db) {
         s.reading.resume_pct = pct;
     }
     s.jobs.last_cache = db.meta("precache_status").ok().flatten().unwrap_or_default();
-    s.items = db.load_feed_cards().unwrap_or_default();
+    apply_items(s, db.load_feed_cards().unwrap_or_default(), db.load_aliases().unwrap_or_default());
     reload_state(s, db);
 }
 
 fn reload_state(s: &mut AppState, db: &Db) {
     s.topics = db.load_topics().unwrap_or_default();
     s.read = db.load_read().unwrap_or_default();
+    merge_reads(s);
     s.todos = db.load_todos().unwrap_or_default();
     if !s.open_id.is_empty() {
-        if let Ok(docs) = db.load_documents_for(&s.open_id) {
-            s.docs.extend(docs);
-        }
+        reading::load_open_docs(s, db);
     }
     s.image_usage = db.image_usage().unwrap_or(0);
     s.progress = db.load_progress().unwrap_or_default();
@@ -938,7 +998,8 @@ impl FeedEntry {
 }
 
 fn item_by_id<'a>(s: &'a AppState, id: &str) -> Option<&'a Item> {
-    s.items.iter().find(|it| it.id == id)
+    // A sync may drop the article that is open. Keep its title and actions.
+    s.items.iter().find(|it| it.id == id).or_else(|| s.reading.open_item.as_ref().filter(|it| it.id == id))
 }
 
 fn feed_entries(s: &AppState, ids: &[String]) -> Vec<FeedEntry> {
@@ -1060,29 +1121,47 @@ fn poster_el(s: &AppState, item: &Item, k: &Kit, w: f32, h: f32) -> El {
 const READER_LINE_STEP: f32 = 84.0;
 
 fn reader_tab_keys(s: &AppState) -> Vec<String> {
-    let mut keys = Vec::new();
-    if let Some(item) = s.items.iter().find(|it| it.id == s.open_id) {
-        for tab in &item.read_tabs {
-            let canon = crate::model::canon_tab(tab);
-            if !keys.iter().any(|k| k == &canon) {
-                keys.push(canon);
-            }
-        }
-    }
+    let mut keys = advertised_tabs(s);
     for tab in ["sum", "full", "web", "zh"] {
-        if s.docs.contains_key(&(s.open_id.clone(), tab.into())) && !keys.iter().any(|k| k == tab) {
+        if tab_body(s, tab).is_some() && !keys.iter().any(|k| k == tab) {
             keys.push(tab.into());
         }
     }
-    if keys.is_empty() {
-        if s.docs.contains_key(&(s.open_id.clone(), "中文摘要".into())) {
-            keys.push("sum".into());
-        }
-        if s.docs.contains_key(&(s.open_id.clone(), "原文·译文".into())) {
-            keys.push("full".into());
+    // The feed can advertise a version before it can be downloaded. Such a tab
+    // would only show an empty page beside the version that does exist.
+    if !s.reader_loading && keys.iter().any(|tab| tab_body(s, tab).is_some()) {
+        keys.retain(|tab| tab_body(s, tab).is_some());
+    }
+    keys
+}
+
+fn advertised_tabs(s: &AppState) -> Vec<String> {
+    let mut keys = Vec::new();
+    for tab in item_by_id(s, &s.open_id).into_iter().flat_map(|item| &item.read_tabs) {
+        let canon = crate::model::canon_tab(tab);
+        if !keys.contains(&canon) {
+            keys.push(canon);
         }
     }
     keys
+}
+
+/// Demo data stores its versions under the Chinese tab names.
+fn tab_body<'a>(s: &'a AppState, tab: &str) -> Option<&'a str> {
+    let label = (tab != "zh").then(|| crate::model::tab_label(tab));
+    std::iter::once(tab)
+        .chain(label)
+        .filter_map(|key| s.docs.get(&(s.open_id.clone(), key.into())))
+        .map(String::as_str)
+        .find(|body| !body.trim().is_empty())
+}
+
+/// Versions the feed lists that this library does not hold. A page that could
+/// not be extracted has its own note.
+fn missing_tabs(s: &AppState) -> Vec<String> {
+    let failed = s.docs.contains_key(&(s.open_id.clone(), "webFail".into()));
+    let known = |tab: &str| matches!(tab, "sum" | "full") || tab == "web" && !failed;
+    advertised_tabs(s).into_iter().filter(|tab| known(tab) && tab_body(s, tab).is_none()).collect()
 }
 
 fn reader_tab_labels(keys: &[String]) -> Vec<&'static str> {
@@ -1113,12 +1192,7 @@ fn reader_view(s: &AppState) -> El {
     let title = item.map(|it| it.title.as_str()).or_else(|| people_item.map(|it| it.title.as_str())).unwrap_or("文章");
     let tab_keys = reader_tab_keys(s);
     let tab_key = tab_keys.get(s.reader_tab).or_else(|| tab_keys.first()).map(String::as_str).unwrap_or("sum");
-    let body = s
-        .docs
-        .get(&(s.open_id.clone(), tab_key.into()))
-        .or_else(|| s.docs.get(&(s.open_id.clone(), crate::model::tab_label(tab_key).into())))
-        .map(String::as_str)
-        .unwrap_or("");
+    let body = tab_body(s, tab_key).unwrap_or("");
     let url = item.map(|it| it.url.as_str()).or_else(|| people_item.map(|it| it.url.as_str())).unwrap_or("");
     let progress = if s.scroll_d > 1.0 { (s.scroll_y / s.scroll_d).clamp(0.0, 1.0) } else { 0.0 };
 
@@ -1149,6 +1223,9 @@ fn reader_view(s: &AppState) -> El {
         });
     }
     let waiting = (s.reader_loading || s.reading.refreshing) && body.trim().is_empty();
+    if !body.is_empty() && !s.reader_loading && !s.reading.refreshing {
+        article = article.child(missing_versions_note(s, k));
+    }
     let article =
         col().w_full().max_w(800.0).gap(14.0).px(30.0).pb(52.0).child(article).child(if !body.trim().is_empty() {
             reader_body(s, k, body, title)
@@ -1162,7 +1239,7 @@ fn reader_view(s: &AppState) -> El {
                 .child(el().w_full().h(10.0).fill(k.c.layer_01))
                 .child(el().w(245.0).h(10.0).fill(k.c.layer_01))
         } else {
-            no_reader_card(k, item)
+            no_reader_card(s, k, item)
         });
     col()
         .w_full()
@@ -1316,7 +1393,7 @@ fn maybe_auto_read(s: &mut AppState, now: i64) {
     if s.reader_loading || s.read.get(&s.open_id).map(|r| r.read).unwrap_or(false) {
         return;
     }
-    let Some(item) = s.items.iter().find(|it| it.id == s.open_id) else { return };
+    let Some(item) = item_by_id(s, &s.open_id) else { return };
     if item.kind == "video" || item.kind == "podcast" {
         return;
     }
@@ -1333,7 +1410,7 @@ fn reader_button(label: &str) -> Button {
 
 fn reader_toolbar(s: &AppState, k: &Kit, tab_keys: &[String], url: &str) -> El {
     let read = s.read.get(&s.open_id).is_some_and(|r| r.read);
-    let bookmarked = s.todos.iter().any(|t| !t.deleted && (t.id == s.open_id || t.feed_id == s.open_id));
+    let bookmarked = is_bookmarked(s, &s.open_id);
     let bookmark_label = if bookmarked { "取消书签" } else { "加入书签" };
     let mut tools = row()
         .w_full()
@@ -1739,7 +1816,32 @@ fn comments_block(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
     block
 }
 
-fn no_reader_card(k: &Kit, item: Option<&Item>) -> El {
+fn missing_versions_note(s: &AppState, k: &Kit) -> El {
+    let missing = missing_tabs(s);
+    if s.demo || missing.is_empty() {
+        return el().h(0.0);
+    }
+    row()
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(
+            text(format!("「{}」暂时没有取到，可先读现有版本", reader_tab_labels(&missing).join("」「")))
+                .font(meta_style())
+                .color(k.c.text_muted)
+                .shrink()
+                .wrap(),
+        )
+        .child(
+            Button::new("重新获取")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| sync_open_reader(s, false))
+                .build(k),
+        )
+}
+
+fn no_reader_card(s: &AppState, k: &Kit, item: Option<&Item>) -> El {
     let Some(item) = item else {
         return text("这篇还没有阅读版。").font(body_style()).color(k.c.text_weak);
     };
@@ -1752,7 +1854,14 @@ fn no_reader_card(k: &Kit, item: Option<&Item>) -> El {
             text(if item.has_reader() { "阅读版还没同步到本地" } else { "这篇还没有阅读版" })
                 .font(title_style())
                 .color(k.c.text_strong),
-        )
+        );
+    if !s.reading.error.is_empty() {
+        let retry = if s.reading.retry_at.is_some() { "，稍后会自动重试" } else { "" };
+        card = card.child(
+            text(format!("{}{retry}", s.reading.error)).font(meta_style()).color(k.c.text_muted).wrap(),
+        );
+    }
+    card = card
         .child(
             row()
                 .gap(8.0)
@@ -2503,7 +2612,7 @@ fn snapshot_of(item: &Item) -> crate::creator::ItemSnapshot {
 }
 
 fn open_item_composer(s: &mut AppState) {
-    let Some(item) = s.items.iter().find(|it| it.id == s.open_id).cloned() else {
+    let Some(item) = item_by_id(s, &s.open_id).cloned() else {
         return;
     };
     s.composer_open = true;
@@ -2630,11 +2739,11 @@ fn refresh_creator(s: &mut AppState) {
     let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
-        let result = (|| {
+        let result = guarded(|| {
             let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
             let db = Db::open(&home).map_err(|e| e.to_string())?;
             sync::pull_creator(&mut client, &db)
-        })();
+        });
         handle.update(move |s, _| {
             if !s.signed_in || s.session_id != session {
                 return;
@@ -2675,12 +2784,12 @@ fn post_creator_action(s: &mut AppState, body: serde_json::Value, ok_toast: &str
     let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
-        let result = (|| {
+        let result = guarded(|| {
             let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
             let db = Db::open(&home).map_err(|e| e.to_string())?;
             let state = sync::post_creator(&mut client, &db, &body)?;
             Ok::<_, String>((state, client.jar))
-        })();
+        });
         handle.update(move |s, _| {
             if !s.signed_in || s.session_id != session {
                 return;
@@ -2762,7 +2871,7 @@ fn launch_composer_tasks(s: &mut AppState) {
     let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
-        let result = (|| {
+        let result = guarded(|| {
             let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
             let db = Db::open(&home).map_err(|e| e.to_string())?;
             let mut idea_ids = idea_ids;
@@ -2783,7 +2892,7 @@ fn launch_composer_tasks(s: &mut AppState) {
                 last = Some(sync::post_creator(&mut client, &db, &body)?);
             }
             last.map(|state| (state, client.jar)).ok_or_else(|| "没有创建任务".to_string())
-        })();
+        });
         handle.update(move |s, _| {
             if !s.signed_in || s.session_id != session {
                 return;
@@ -3248,23 +3357,21 @@ fn fetch_people_article(s: &mut AppState, id: &str, url: &str) {
     let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
-        let result = (|| {
+        let result = guarded(|| {
             let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
             let db = Db::open(&home).map_err(|e| e.to_string())?;
             if db.document(&id, "web").ok().flatten().is_none() {
                 sync::fetch_external_article(&mut client, &db, &id, &url, image_max)?;
             }
             Ok::<_, String>(())
-        })();
+        });
         handle.update(move |s, _| {
-            if s.session_id != session || s.page != Page::Reader || s.open_id != id {
+            if s.session_id != session || s.page != Page::Reader || s.open_id != canonical(s, &id) {
                 return;
             }
-            s.reader_loading = false;
+            reading::keep_tab(s, |s| s.reader_loading = false);
             if let Ok(db) = Db::open(&s.home) {
-                if let Ok(docs) = db.load_documents_for(&s.open_id) {
-                    s.docs.extend(docs);
-                }
+                reading::load_open_docs(s, &db);
             }
             if let Err(err) = result {
                 s.toast = format!("{err}。可点「原网页」打开。");
@@ -3282,7 +3389,7 @@ fn translate_open_article(s: &mut AppState) {
     }
     let keys = reader_tab_keys(s);
     let tab = keys.get(s.reader_tab).cloned().unwrap_or_else(|| "web".into());
-    let body = s.docs.get(&(s.open_id.clone(), tab)).cloned().unwrap_or_default();
+    let body = tab_body(s, &tab).unwrap_or_default().to_owned();
     let plain = crate::html::extract_plain_html_text(&body);
     if plain.trim().is_empty() {
         s.toast = "这篇还没有可翻译的正文。".into();
@@ -3298,7 +3405,7 @@ fn translate_open_article(s: &mut AppState) {
     let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
-        let result = (|| {
+        let result = guarded(|| {
             let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
             let paras: Vec<String> = plain
                 .split('\n')
@@ -3316,17 +3423,15 @@ fn translate_open_article(s: &mut AppState) {
             let html = zh.split("\n\n").map(|p| format!("<p>{}</p>", p.replace('<', "&lt;"))).collect::<String>();
             db.put_document(&id, "zh", &html).map_err(|e| e.to_string())?;
             Ok::<_, String>(())
-        })();
+        });
         handle.update(move |s, _| {
-            if s.session_id != session || s.page != Page::Reader || s.open_id != id {
+            if s.session_id != session || s.page != Page::Reader || s.open_id != canonical(s, &id) {
                 return;
             }
             match result {
                 Ok(()) => {
                     if let Ok(db) = Db::open(&s.home) {
-                        if let Ok(docs) = db.load_documents_for(&s.open_id) {
-                            s.docs.extend(docs);
-                        }
+                        reading::load_open_docs(s, &db);
                     }
                     s.toast = "已译成中文".into();
                     s.toast_until = now_ms() + 2200;
@@ -3374,10 +3479,15 @@ fn action_id(s: &AppState) -> String {
         return s.open_id.clone();
     }
     let ids = list_ids(s);
-    if ids.contains(&s.selected_id) {
+    let id = if ids.contains(&s.selected_id) {
         s.selected_id.clone()
     } else {
         ids.into_iter().next().unwrap_or_default()
+    };
+    if s.page == Page::Todo {
+        todo::row_article(s, &id)
+    } else {
+        id
     }
 }
 
@@ -3550,12 +3660,12 @@ fn start_login(s: &mut AppState) {
     s.login_error.clear();
     s.status = "正在登录".into();
     std::thread::spawn(move || {
-        let result = (|| {
+        let result = guarded(|| {
             let mut client = Client::new(server, CookieJar::default()).map_err(|e| e.to_string())?;
             let account = sync::login(&mut client, &user, &pass)?;
             let home = profiles::activate(&root, &account.username, &client.base, &client.jar)?;
             Ok::<_, String>((account, home))
-        })();
+        });
         handle.update(move |s, tx| match result {
             Ok((account, home)) => {
                 s.home = home;
@@ -3613,6 +3723,8 @@ fn end_session(s: &mut AppState) {
     s.reading.order.clear();
     s.reading.resume_id.clear();
     s.items.clear();
+    s.aliases.clear();
+    s.reading.open_item = None;
     s.docs.clear();
     s.reader_html.get_mut().take();
     s.read.clear();
@@ -3666,16 +3778,16 @@ fn start_sync_for(s: &mut AppState, manual: bool, login: Option<crate::model::Ac
     let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
-        let outcome = (|| {
+        let outcome = guarded(|| {
             let before = jar.clone();
             let mut client = Client::new(server.clone(), jar).map_err(|e| e.to_string())?;
             let db = Db::open(&home).map_err(|e| e.to_string())?;
             let updated = handle.clone();
             let on_feed = |db: &Db| {
-                if let Ok(cards) = db.load_feed_cards() {
+                if let (Ok(cards), Ok(aliases)) = (db.load_feed_cards(), db.load_aliases()) {
                     updated.update(move |s, _| {
                         if s.session_id == session && s.signed_in {
-                            s.items = cards;
+                            apply_items(s, cards, aliases);
                             if s.page == Page::Feed {
                                 ensure_selection(s);
                             }
@@ -3694,7 +3806,7 @@ fn start_sync_for(s: &mut AppState, manual: bool, login: Option<crate::model::Ac
             };
             let pending = db.has_pending().unwrap_or(false);
             Ok::<_, String>((outcome, before, client.jar, pending))
-        })();
+        });
         handle.update(move |s, _| {
             if s.session_id != session || !s.signed_in || s.home != home || s.server != server {
                 return;
@@ -3782,10 +3894,7 @@ fn sync_open_reader(s: &mut AppState, extract_page: bool) {
     }
     s.reading.refreshing = true;
     let id = s.open_id.clone();
-    let url = s
-        .items
-        .iter()
-        .find(|it| it.id == id)
+    let url = item_by_id(s, &id)
         .map(|it| it.url.clone())
         .or_else(|| s.people.items.iter().find(|it| it.id == id).map(|it| it.url.clone()))
         .unwrap_or_default();
@@ -3798,7 +3907,7 @@ fn sync_open_reader(s: &mut AppState, extract_page: bool) {
     let session = s.session_id;
     std::thread::spawn(move || {
         let jar = CookieJar::load(&cookie_path(&home));
-        let result: Result<(), String> = (|| {
+        let result: Result<(), String> = guarded(|| {
             let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
             let db = Db::open(&home).map_err(|e| e.to_string())?;
             if extract_page {
@@ -3819,26 +3928,35 @@ fn sync_open_reader(s: &mut AppState, extract_page: bool) {
             } else {
                 Err("没有拿到阅读版，可以打开原文。".into())
             }
-        })();
+        });
         handle.update(move |s, _| {
-            if s.session_id != session || s.page != Page::Reader || s.open_id != id {
+            if s.session_id != session || s.page != Page::Reader || s.open_id != canonical(s, &id) {
                 return;
             }
             s.reading.refreshing = false;
             if let Ok(db) = Db::open(&s.home) {
-                if let Ok(docs) = db.load_documents_for(&s.open_id) {
-                    s.docs.extend(docs);
-                }
+                reading::load_open_docs(s, &db);
                 load_disk_images(s);
+            }
+            if result.is_ok() {
+                s.reading.clear_retry();
             }
             match result {
                 Ok(()) => {
-                    s.status = "这篇阅读版已同步".into();
+                    let missing = missing_tabs(s);
+                    s.status = if extract_page {
+                        "原网页正文已保存".into()
+                    } else if missing.is_empty() {
+                        "这篇阅读版已同步".into()
+                    } else {
+                        format!("服务器还没有提供「{}」", reader_tab_labels(&missing).join("」「"))
+                    };
                     s.toast = s.status.clone();
                     s.toast_until = now_ms() + 2400;
                 }
                 Err(err) => {
                     s.status = err.clone();
+                    s.reading.error.clone_from(&err);
                     s.toast = format!("{err} 可点「打开原文」。");
                     s.toast_until = now_ms() + 4200;
                 }

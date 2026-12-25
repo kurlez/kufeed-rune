@@ -67,13 +67,7 @@ pub(super) fn visible_ids(s: &AppState) -> Vec<String> {
         s.todos
             .iter()
             .filter(|t| !t.deleted)
-            .map(|t| {
-                if t.feed_id.is_empty() {
-                    t.id.as_str()
-                } else {
-                    t.feed_id.as_str()
-                }
-            })
+            .flat_map(|t| [canonical(s, &t.id), canonical(s, &t.feed_id)])
             .collect()
     } else {
         HashSet::new()
@@ -758,10 +752,7 @@ fn card(s: &AppState, k: &Kit, id: &str) -> El {
         return el();
     };
     let read = s.read.get(id).is_some_and(|r| r.read);
-    let saved = s
-        .todos
-        .iter()
-        .any(|t| !t.deleted && (t.id == id || t.feed_id == id));
+    let saved = is_bookmarked(s, id);
     let selected = s.selected_id == id;
     let source = crate::labels::source_label(&item.source);
     let mut meta = vec![source.as_str()];

@@ -17,6 +17,12 @@ pub(super) struct Reading {
     pending: Option<Vec<String>>,
     pub refreshing: bool,
     saved: Option<(String, String, f32, u8)>,
+    /// The open article, kept when a sync removes it from the list.
+    pub open_item: Option<Item>,
+    /// Why the open article has no body, and when to try again.
+    pub error: String,
+    pub retry_at: Option<i64>,
+    retries: usize,
 }
 
 impl Default for Reading {
@@ -32,6 +38,10 @@ impl Default for Reading {
             pending: None,
             refreshing: false,
             saved: None,
+            open_item: None,
+            error: String::new(),
+            retry_at: None,
+            retries: 0,
         }
     }
 }
@@ -41,7 +51,14 @@ impl Reading {
         !self.saved.as_ref().is_some_and(|p| p.2 == y)
     }
 
+    pub fn clear_retry(&mut self) {
+        self.error.clear();
+        self.retry_at = None;
+        self.retries = 0;
+    }
+
     pub fn cancel(&mut self) {
+        self.clear_retry();
         self.pending = None;
         self.refreshing = false;
         self.generation.fetch_add(1, Ordering::Relaxed);
@@ -98,13 +115,82 @@ pub(super) fn back_from_reader(s: &mut AppState, tx: &mut Tx) {
 }
 
 pub(super) fn has_active_body(s: &AppState) -> bool {
-    let keys = reader_tab_keys(s);
-    let key = keys.get(s.reader_tab).map(String::as_str).unwrap_or("sum");
-    [key, crate::model::tab_label(key)].iter().any(|tab| {
-        s.docs
-            .get(&(s.open_id.clone(), (*tab).into()))
-            .is_some_and(|body| !body.trim().is_empty())
-    })
+    tab_body(s, &active_tab(s)).is_some()
+}
+
+fn has_any_body(s: &AppState) -> bool {
+    ["sum", "full", "web", "zh"].iter().any(|tab| tab_body(s, tab).is_some())
+}
+
+fn active_tab(s: &AppState) -> String {
+    reader_tab_keys(s).into_iter().nth(s.reader_tab).unwrap_or_else(|| "sum".into())
+}
+
+/// The first version that can be read now.
+fn first_readable(s: &AppState) -> usize {
+    reader_tab_keys(s).iter().position(|tab| tab_body(s, tab).is_some()).unwrap_or(0)
+}
+
+/// Tabs appear as versions arrive and disappear when one cannot be fetched.
+/// Keep showing the same version through such a change.
+pub(super) fn keep_tab(s: &mut AppState, change: impl FnOnce(&mut AppState)) {
+    if s.page != Page::Reader {
+        return change(s);
+    }
+    let before = active_tab(s);
+    change(s);
+    let kept = reader_tab_keys(s).iter().position(|tab| *tab == before);
+    s.reader_tab = kept.unwrap_or_else(|| first_readable(s));
+    let now = active_tab(s);
+    if now != before {
+        // The offset belongs to the version that is no longer shown.
+        s.reading.saved = None;
+        s.scroll_y = 0.0;
+        s.scroll_d = 0.0;
+        s.restore_y = (!s.demo)
+            .then(|| Db::open(&s.home).ok()?.reader_pos(&s.open_id, &now).ok()?)
+            .flatten()
+            .filter(|y| *y > 0.0);
+    }
+}
+
+pub(super) fn merge_docs(s: &mut AppState, docs: HashMap<(String, String), String>) {
+    keep_tab(s, |s| s.docs.extend(docs));
+    if has_any_body(s) {
+        s.reading.clear_retry();
+    }
+}
+
+pub(super) fn load_open_docs(s: &mut AppState, db: &Db) {
+    if let Ok(docs) = db.load_documents_for(&s.open_id) {
+        merge_docs(s, docs);
+    }
+}
+
+// Wait longer each time. A manual sync, a background sync and reopening the
+// article all try again at once.
+const RETRY_DELAYS: [i64; 3] = [11_000, 30_000, 60_000];
+
+fn finish_loading(s: &mut AppState, error: Option<String>) {
+    keep_tab(s, |s| s.reader_loading = false);
+    if has_any_body(s) {
+        s.reading.clear_retry();
+        return;
+    }
+    s.reading.error = error.unwrap_or_default();
+    // Nothing to wait for when the feed lists no version of this article.
+    let expected = !advertised_tabs(s).is_empty();
+    s.reading.retry_at = RETRY_DELAYS.get(s.reading.retries).filter(|_| expected).map(|delay| now_ms() + delay);
+    s.reading.retries += 1;
+}
+
+pub(super) fn retry_if_due(s: &mut AppState, now: i64) -> bool {
+    if s.page != Page::Reader || s.reader_loading || s.reading.refreshing || s.reading.retry_at.is_none_or(|at| at > now) {
+        return false;
+    }
+    s.reading.retry_at = None;
+    prepare_open_article(s);
+    true
 }
 
 pub(super) fn persist_progress(s: &mut AppState) {
@@ -210,7 +296,9 @@ pub(super) fn open_article(s: &mut AppState, id: &str, tx: &mut Tx) {
     }
     s.reading.cancel();
     s.reader_loading = false;
-    s.open_id = id.to_string();
+    s.open_id = canonical(s, id).to_string();
+    let id = &s.open_id.clone();
+    s.reading.open_item = item_by_id(s, id).cloned();
     s.selected_id = id.to_string();
     s.page = Page::Reader;
     s.reader_tab = 0;
@@ -223,32 +311,27 @@ pub(super) fn open_article(s: &mut AppState, id: &str, tx: &mut Tx) {
     if let Some(db) = db.as_ref() {
         s.docs
             .retain(|(key, _), _| key == id || neighbors.contains(key));
-        if !s
-            .docs
-            .keys()
-            .any(|(key, tab)| key == id && matches!(tab.as_str(), "full" | "web"))
-        {
-            if let Ok(docs) = db.load_documents_for(id) {
-                s.docs.extend(docs);
-            }
+        // The background queue may have saved more versions since the prefetch.
+        if let Ok(docs) = db.load_documents_for(id) {
+            s.docs.extend(docs);
         }
     }
     let opinion = s
         .people
         .items
         .iter()
-        .find(|it| it.id == id)
+        .find(|it| it.id == *id)
         .filter(|_| item_by_id(s, id).is_none());
     if let Some(it) = opinion.filter(|it| !it.gist.is_empty()) {
         s.docs
             .entry((id.into(), "sum".into()))
             .or_insert_with(|| format!("<p>{}</p>", it.gist));
     }
-    if s.reading.resume_id == id {
-        s.reader_tab = reader_tab_keys(s)
-            .iter()
-            .position(|key| key == &s.reading.resume_tab)
-            .unwrap_or(0);
+    s.reader_tab = first_readable(s);
+    if s.reading.resume_id == *id {
+        if let Some(tab) = reader_tab_keys(s).iter().position(|key| *key == s.reading.resume_tab) {
+            s.reader_tab = tab;
+        }
     }
     restore_position(s, tx, db.as_ref());
     if s.demo {
@@ -257,11 +340,11 @@ pub(super) fn open_article(s: &mut AppState, id: &str, tx: &mut Tx) {
     prepare_open_article(s);
 }
 
-/// When offline, use only the local documents and images. Re-run on
-/// reconnection without re-opening the article or resetting its scroll offset.
+/// Load what the open article still lacks. Re-run on reconnection without
+/// re-opening the article or resetting its scroll offset.
 pub(super) fn prepare_open_article(s: &mut AppState) {
     let images_ready = load_disk_images(s);
-    if s.link == Link::Offline || s.reader_loading || s.reading.refreshing {
+    if s.reader_loading || s.reading.refreshing {
         return;
     }
     let open_id = s.open_id.clone();
@@ -279,41 +362,40 @@ pub(super) fn prepare_open_article(s: &mut AppState) {
         }
         return;
     }
-    let ready = |tab: &str| {
-        s.docs
-            .get(&(id.into(), tab.into()))
-            .is_some_and(|b| !b.trim().is_empty())
+    let complete = if advertised_tabs(s).is_empty() {
+        tab_body(s, "full").is_some() || tab_body(s, "web").is_some()
+    } else {
+        missing_tabs(s).is_empty()
     };
-    let complete = item_by_id(s, id)
-        .map(|it| &it.read_tabs)
-        .filter(|tabs| !tabs.is_empty())
-        .map(|tabs| tabs.iter().all(|tab| ready(&crate::model::canon_tab(tab))))
-        .unwrap_or_else(|| ready("full") || ready("web"));
+    // One failed background request marks the app offline. That must not keep
+    // the article the user is waiting for from being requested.
+    let offline = s.link == Link::Offline;
     let mut jobs = vec![];
-    if !complete || !images_ready {
+    if !complete || !images_ready && !offline {
         jobs.push(id.to_owned());
-        s.reader_loading = !complete;
     }
-    if s.auto_precache {
+    if s.auto_precache && !offline {
         jobs.extend(s.reading.neighbors(id).into_iter().filter(|key| {
             item_by_id(s, key).is_some() && !s.docs.keys().any(|(cached, _)| cached == key)
         }));
     }
-    request_reading_window(s, jobs);
+    if request_reading_window(s, jobs) && !complete {
+        keep_tab(s, |s| s.reader_loading = true);
+    }
 }
 
 // Keep the newest intent when rapidly paging through the library. At most
 // two workers may be waiting on the network and only one job can be queued.
-fn request_reading_window(s: &mut AppState, ids: Vec<String>) {
+fn request_reading_window(s: &mut AppState, ids: Vec<String>) -> bool {
     if ids.is_empty() {
-        return;
+        return false;
     }
     let Some(handle) = s.handle.clone() else {
-        return;
+        return false;
     };
     if s.reading.workers >= 2 {
         s.reading.pending = Some(ids);
-        return;
+        return true;
     }
     s.reading.workers += 1;
     let generation = s.reading.generation.clone();
@@ -325,8 +407,10 @@ fn request_reading_window(s: &mut AppState, ids: Vec<String>) {
     let foreground = usize::from(ids[0] == s.open_id);
     std::thread::spawn(move || {
         let current = || generation.load(Ordering::Relaxed) == token;
-        let jar = CookieJar::load(&cookie_path(&home));
-        if let (Ok(mut client), Ok(db)) = (Client::new(server, jar), Db::open(&home)) {
+        let result = guarded(|| {
+            let jar = CookieJar::load(&cookie_path(&home));
+            let mut client = Client::new(server, jar).map_err(|e| e.to_string())?;
+            let db = Db::open(&home).map_err(|e| e.to_string())?;
             let ready = |id: &str, docs: &HashMap<(String, String), String>| {
                 if !current() {
                     return;
@@ -337,34 +421,38 @@ fn request_reading_window(s: &mut AppState, ids: Vec<String>) {
                     if !active(s, token, session) {
                         return;
                     }
-                    s.docs.extend(docs);
-                    if id == s.open_id {
-                        s.reader_loading = false;
+                    merge_docs(s, docs);
+                    if canonical(s, &id) == s.open_id {
+                        finish_loading(s, None);
                     }
                 });
             };
             let (first, others) = ids.split_at(foreground);
             if let Some(id) = first.first().filter(|_| current()) {
-                let _ = sync::open_article(&mut client, &db, id, image_max, |docs| ready(id, docs));
+                let error = sync::open_article(&mut client, &db, id, image_max, |docs| ready(id, docs)).err();
                 handle.update(move |s, _| {
                     if active(s, token, session) {
-                        s.reader_loading = false;
+                        if s.reader_loading {
+                            finish_loading(s, error);
+                        }
                         load_disk_images(s);
                     }
                 });
             }
             sync::warm_articles(&mut client, &db, others, image_max, current, ready);
-        }
+            Ok(())
+        });
         handle.update(move |s, _| {
             s.reading.workers -= 1;
-            if active(s, token, session) {
-                s.reader_loading = false;
+            if s.reader_loading && active(s, token, session) {
+                finish_loading(s, result.err());
             }
             if let Some(ids) = s.reading.pending.take() {
                 request_reading_window(s, ids);
             }
         });
     });
+    true
 }
 
 fn active(s: &AppState, token: u64, session: u64) -> bool {
@@ -516,5 +604,163 @@ mod tests {
         drop(rt);
         drop(db);
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    fn article(id: &str, tabs: &[&str]) -> Item {
+        Item {
+            id: id.into(),
+            title: format!("标题 {id}"),
+            read_tabs: tabs.iter().map(|tab| tab.to_string()).collect(),
+            ..Item::default()
+        }
+    }
+
+    // A signed-in library on disk, so opening an article reads real documents.
+    fn library(name: &str, items: Vec<Item>) -> (AppState, Db) {
+        let home = std::env::temp_dir().join(format!("df-{name}-{}-{}", std::process::id(), now_ms()));
+        let db = Db::open(&home).unwrap();
+        let mut s = AppState::blank();
+        s.signed_in = true;
+        s.home = home;
+        s.page = Page::Feed;
+        s.link = Link::Online;
+        s.items = items;
+        (s, db)
+    }
+
+    fn docs(id: &str, tab: &str) -> HashMap<(String, String), String> {
+        HashMap::from([((id.to_owned(), tab.to_owned()), format!("<p>{tab} 正文</p>"))])
+    }
+
+    fn screen(s: AppState) -> (String, AppState) {
+        let mut rt = Runtime::new(s, view, (1180.0, 760.0), Env::new(false, 1.0));
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        (rt.a11y_json(), rt.state)
+    }
+
+    #[test]
+    fn an_article_with_one_of_two_versions_opens_on_the_one_it_has() {
+        let (mut s, db) = library("partial", vec![article("a", &["sum", "full"])]);
+        db.put_document("a", "full", "<p>完整译文</p>").unwrap();
+        open_article(&mut s, "a", &mut Tx::default());
+        assert_eq!(reader_tab_keys(&s), ["full"]);
+        assert!(has_active_body(&s));
+        let (shown, mut s) = screen(s);
+        assert!(shown.contains("完整译文") && !shown.contains("还没同步到本地"));
+        assert!(shown.contains("「中文摘要」暂时没有取到"), "the gap is still reported");
+
+        // The missing version arrives while the user is reading.
+        s.scroll_y = 40.0;
+        merge_docs(&mut s, docs("a", "sum"));
+        assert_eq!(reader_tab_keys(&s), ["sum", "full"]);
+        assert_eq!((active_tab(&s).as_str(), s.scroll_y), ("full", 40.0));
+        let (shown, s) = screen(s);
+        assert!(shown.contains("完整译文") && !shown.contains("暂时没有取到"));
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn loading_shows_the_requested_version_then_falls_back_to_what_arrived() {
+        let (mut s, _db) = library("fallback", vec![article("a", &["sum", "full"])]);
+        open_article(&mut s, "a", &mut Tx::default());
+        keep_tab(&mut s, |s| s.reader_loading = true);
+        assert_eq!((reader_tab_keys(&s).len(), active_tab(&s).as_str()), (2, "sum"));
+        merge_docs(&mut s, docs("a", "full"));
+        assert_eq!(active_tab(&s), "sum", "still loading");
+        finish_loading(&mut s, Some("正文返回 503".into()));
+        assert_eq!(active_tab(&s), "full");
+        assert!(has_active_body(&s) && s.reading.retry_at.is_none() && s.reading.error.is_empty());
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn an_article_without_a_body_explains_why_and_retries_with_growing_delays() {
+        let (mut s, db) = library("retry", vec![article("a", &["full"]), article("b", &[])]);
+        open_article(&mut s, "a", &mut Tx::default());
+        for delay in RETRY_DELAYS {
+            let now = now_ms();
+            finish_loading(&mut s, Some("正文返回 503".into()));
+            let at = s.reading.retry_at.unwrap();
+            assert!((at - now - delay).abs() < 500);
+            assert!(caching::next_deadline(&s, now).unwrap() <= at);
+            assert!(!retry_if_due(&mut s, at - 1));
+            assert!(retry_if_due(&mut s, at));
+        }
+        finish_loading(&mut s, Some("正文返回 503".into()));
+        assert_eq!(s.reading.retry_at, None, "retries are bounded");
+        let (shown, mut s) = screen(s);
+        assert!(shown.contains("还没同步到本地") && shown.contains("正文返回 503"));
+
+        // The background queue saves the body after all.
+        db.put_document("a", "full", "<p>补到的正文</p>").unwrap();
+        load_open_docs(&mut s, &db);
+        assert!(s.reading.error.is_empty());
+        let (shown, mut s) = screen(s);
+        assert!(shown.contains("补到的正文") && !shown.contains("还没同步到本地"));
+
+        open_article(&mut s, "b", &mut Tx::default());
+        finish_loading(&mut s, Some("没有可缓存的阅读版".into()));
+        assert_eq!(s.reading.retry_at, None, "no version is expected for this one");
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn a_body_saved_after_the_prefetch_is_used_when_the_article_opens() {
+        let (mut s, db) = library("prefetch", vec![article("a", &["sum", "full"]), article("b", &["sum", "web"])]);
+        open_article(&mut s, "a", &mut Tx::default());
+        merge_docs(&mut s, docs("b", "web"));
+        db.put_document("b", "sum", "<p>稍后存入的摘要</p>").unwrap();
+        assert!(reader_step(&mut s, 1, &mut Tx::default()));
+        assert_eq!(reader_tab_keys(&s), ["sum", "web"]);
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn an_open_duplicate_follows_the_article_it_was_merged_into() {
+        let (mut s, db) =
+            library("merge", vec![article("dup", &["full"]), article("next", &["sum"]), article("main", &["full"])]);
+        db.put_document("dup", "full", "<p>旧记录的正文</p>").unwrap();
+        open_article(&mut s, "dup", &mut Tx::default());
+        s.reading.resume_id = "dup".into();
+        s.scroll_y = 25.0;
+        let mark = |at| ReadRec { read: true, at, how: "manual".into(), dirty: false };
+        s.read.insert("dup".into(), mark(20));
+        s.read.insert("main".into(), ReadRec { read: false, ..mark(10) });
+
+        let aliases = HashMap::from([("dup".to_owned(), "main".to_owned())]);
+        apply_items(&mut s, vec![article("next", &["sum"]), article("main", &["full"])], aliases);
+        assert_eq!((s.open_id.as_str(), s.selected_id.as_str()), ("main", "main"));
+        assert_eq!(s.reading.order, ["main", "next"], "listed once, in the order the user saw");
+        assert_eq!(s.reading.resume_id, "main");
+        assert!(has_active_body(&s), "the body moves with the article");
+        assert_eq!(s.scroll_y, 25.0);
+        assert!(s.read["main"].read, "the newest mark wins");
+        assert!(reader_step(&mut s, 1, &mut Tx::default()));
+        assert_eq!(s.open_id, "next");
+        assert!(!reader_step(&mut s, 1, &mut Tx::default()), "the article does not come up again");
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn an_open_article_dropped_by_a_sync_stays_readable() {
+        let (mut s, db) = library("dropped", vec![article("a", &["full"]), article("b", &["full"])]);
+        db.put_document("a", "full", "<p>仍可阅读</p>").unwrap();
+        open_article(&mut s, "a", &mut Tx::default());
+        apply_items(&mut s, vec![article("b", &["full"])], HashMap::new());
+        let (shown, mut s) = screen(s);
+        assert!(shown.contains("标题 a") && shown.contains("仍可阅读"));
+        assert!(shown.contains("1 / 2"));
+        back_from_reader(&mut s, &mut Tx::default());
+        assert_eq!(visible_ids(&s), ["b"]);
+        assert_eq!(s.selected_id, "b");
+        let _ = std::fs::remove_dir_all(s.home);
+    }
+
+    #[test]
+    fn a_panicking_worker_reports_an_error_instead_of_stopping() {
+        assert_eq!(guarded(|| Ok(1)), Ok(1));
+        assert!(guarded::<()>(|| panic!("test")).is_err());
     }
 }

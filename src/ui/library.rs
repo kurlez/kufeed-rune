@@ -35,7 +35,7 @@ fn articles(s: &AppState) -> Vec<Article> {
         .filter(|(_, item)| s.people_topic.is_empty() || item.topics.contains(&s.people_topic))
         .filter(|(_, item)| s.people_person.is_empty() || item.person == s.people_person)
         .map(|(index, item)| {
-            let feed = crate::people::feed_id(item);
+            let feed = canonical(s, &crate::people::feed_id(item)).to_owned();
             let id = if !feed.is_empty() && local.remove(feed.as_str()) {
                 feed
             } else {
